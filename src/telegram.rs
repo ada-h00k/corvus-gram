@@ -1,0 +1,1553 @@
+//! The long-running Telegram daemon for one account.
+//!
+//! Corvus starts this process with `-a <account> jsonRpc` and talks to it over
+//! JSON-RPC on stdin/stdout. Incoming Telegram updates are forwarded as
+//! Signal-shaped envelopes; the RPC methods cover sending text and files,
+//! attachment downloads, contacts, groups and the account profile.
+
+use crate::accounts;
+use crate::attachments;
+use crate::envelope;
+use crate::protocol;
+use base64::Engine;
+use grammers_client::client::MessageIter;
+use grammers_client::message::InputMessage;
+use grammers_client::peer::Peer;
+use grammers_client::sender::UpdatesConfiguration;
+use grammers_client::session::types::{PeerId, PeerInfo, PeerKind, PeerRef};
+use grammers_client::session::Session;
+use grammers_client::tl;
+use grammers_client::update::Update;
+use grammers_client::{Client, SenderPool};
+use grammers_session::storages::SqliteSession;
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::{mpsc, Mutex};
+
+const MAX_AVATAR_BYTES: usize = 5 * 1024 * 1024;
+
+enum Command {
+    Rpc(protocol::Request),
+    Shutdown,
+}
+
+struct Daemon {
+    account: String,
+    user_id: i64,
+    out: mpsc::UnboundedSender<Value>,
+    history_import: Mutex<Option<HistoryImportState>>,
+}
+
+struct ImportChat {
+    peer_ref: PeerRef,
+}
+
+/// State of the one-time full history import. It walks every dialog and all of
+/// its messages and is kept between the paged RPC calls. Corvus orders the
+/// imported messages by their original timestamps.
+struct HistoryImportState {
+    chats: Vec<ImportChat>,
+    next_chat: usize,
+    current: Option<MessageIter>,
+    done_chats: usize,
+    total_chats: usize,
+    done_messages: usize,
+    finished: bool,
+}
+
+impl HistoryImportState {
+    async fn start(client: &Client, own_user_id: i64) -> Result<Self, String> {
+        let mut chats = Vec::new();
+        let mut dialogs = client.iter_dialogs();
+        loop {
+            let dialog = match dialogs
+                .next()
+                .await
+                .map_err(|e| format!("cannot load the Telegram chat list: {e}"))?
+            {
+                Some(dialog) => dialog,
+                None => break,
+            };
+            let peer_id = dialog.peer().id();
+            if matches!(peer_id.kind(), PeerKind::User) && peer_id.bare_id() == Some(own_user_id) {
+                continue; // Saved Messages are not a chat with another person.
+            }
+            chats.push(ImportChat {
+                peer_ref: dialog.peer_ref(),
+            });
+        }
+        let total_chats = chats.len();
+        Ok(Self {
+            chats,
+            next_chat: 0,
+            current: None,
+            done_chats: 0,
+            total_chats,
+            done_messages: 0,
+            finished: false,
+        })
+    }
+}
+
+impl Daemon {
+    fn notify(&self, method: &str, params: Value) {
+        let _ = self.out.send(protocol::notification(method, params));
+    }
+
+    fn notify_receive(&self, incoming: envelope::Incoming) {
+        if let Some(value) = incoming.to_envelope() {
+            self.notify("receive", json!({"envelope": value}));
+        }
+    }
+}
+
+pub async fn serve(account: &str) -> Result<(), String> {
+    let config = accounts::load_config(account)?;
+    let credentials = accounts::load_api_credentials()?
+        .ok_or_else(|| "Telegram API credentials are missing; log in again".to_string())?;
+    accounts::create_account_dir(account)?;
+
+    let session = Arc::new(
+        SqliteSession::open(accounts::session_path(account)?)
+            .await
+            .map_err(|e| format!("cannot open the Telegram session: {e}"))?,
+    );
+    let SenderPool {
+        runner,
+        updates,
+        handle,
+    } = SenderPool::new(Arc::clone(&session), credentials.api_id);
+    let client = Client::new(handle);
+    let _pool_task = tokio::spawn(runner.run());
+
+    if !client
+        .is_authorized()
+        .await
+        .map_err(|e| format!("cannot check the Telegram session: {e}"))?
+    {
+        client.disconnect();
+        return Err("the Telegram account is not logged in; log in again".into());
+    }
+
+    // Reading the dialog list once fills the session's peer cache, which the
+    // update stream needs to resolve senders while catching up.
+    {
+        let mut dialogs = client.iter_dialogs();
+        while let Some(_dialog) = dialogs
+            .next()
+            .await
+            .map_err(|e| format!("cannot load the Telegram chat list: {e}"))?
+        {}
+    }
+
+    let mut update_stream = client
+        .stream_updates(updates, UpdatesConfiguration { catch_up: true })
+        .await
+        .map_err(|e| format!("cannot start Telegram updates: {e}"))?;
+
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Value>();
+    tokio::spawn(async move {
+        let mut stdout = tokio::io::stdout();
+        while let Some(value) = out_rx.recv().await {
+            let mut line = value.to_string();
+            line.push('\n');
+            if stdout.write_all(line.as_bytes()).await.is_err() {
+                break;
+            }
+            if stdout.flush().await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<Command>();
+    let input_out = out_tx.clone();
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(tokio::io::stdin()).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            match protocol::parse_request(line) {
+                Ok(request) => {
+                    if cmd_tx.send(Command::Rpc(request)).is_err() {
+                        return;
+                    }
+                }
+                Err(message) => {
+                    let _ = input_out.send(protocol::error(&None, message));
+                }
+            }
+        }
+        let _ = cmd_tx.send(Command::Shutdown);
+    });
+
+    let daemon = Daemon {
+        account: account.to_owned(),
+        user_id: config.user_id,
+        out: out_tx.clone(),
+        history_import: Mutex::new(None),
+    };
+
+    loop {
+        tokio::select! {
+            biased;
+            cmd = cmd_rx.recv() => match cmd {
+                None | Some(Command::Shutdown) => {
+                    let _ = update_stream.sync_update_state().await;
+                    client.disconnect();
+                    return Ok(());
+                }
+                Some(Command::Rpc(request)) => {
+                    let answer = match handle_rpc(&client, &session, &daemon, request.clone()).await {
+                        Ok(result) => protocol::response(&request.id, result),
+                        Err(message) => protocol::error(&request.id, message),
+                    };
+                    let _ = daemon.out.send(answer);
+                }
+            },
+            update = update_stream.next() => match update {
+                Ok(update) => handle_update(&daemon, update),
+                Err(error) => {
+                    eprintln!("corvus-gram: connection lost: {error}");
+                    return Err(format!("the Telegram connection was lost: {error}"));
+                }
+            }
+        }
+    }
+}
+
+fn handle_update(daemon: &Daemon, update: Update) {
+    match update {
+        Update::NewMessage(message) => {
+            if message.outgoing() {
+                return;
+            }
+            if let Some(incoming) = envelope::incoming_from_message(&message) {
+                daemon.notify_receive(incoming);
+            }
+        }
+        Update::MessageEdited(_) => {}
+        Update::MessageDeleted(_) => {}
+        _ => {}
+    }
+}
+
+fn param<'a>(params: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    for key in keys {
+        if let Some(value) = params.get(*key).and_then(Value::as_str) {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed);
+            }
+        }
+    }
+    None
+}
+
+fn recipient_param(params: &Value) -> Option<&str> {
+    for key in ["recipient", "recipients"] {
+        match params.get(key) {
+            Some(Value::String(value)) if !value.trim().is_empty() => return Some(value.trim()),
+            Some(Value::Array(items)) => {
+                if let Some(value) = items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .find(|v| !v.trim().is_empty())
+                {
+                    return Some(value.trim());
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn parse_peer_key(raw: &str) -> Result<PeerId, String> {
+    let mut text = raw.trim();
+    if let Some(rest) = text.strip_prefix("g:") {
+        text = rest.trim();
+    }
+    if let Some(rest) = text.strip_prefix("tg:") {
+        text = rest.trim();
+    }
+    let id: i64 = text
+        .parse()
+        .map_err(|_| format!("not a Telegram chat id: {raw:?}"))?;
+    PeerId::from_bot_api_dialog_id(id).ok_or_else(|| format!("not a Telegram chat id: {raw:?}"))
+}
+
+fn target_peer_id(params: &Value) -> Result<PeerId, String> {
+    if let Some(group) = param(params, &["groupId"]) {
+        return parse_peer_key(group);
+    }
+    let raw = recipient_param(params).ok_or("no recipient given")?;
+    parse_peer_key(raw)
+}
+
+async fn peer_ref_for(
+    client: &Client,
+    session: &Arc<SqliteSession>,
+    peer_id: PeerId,
+) -> Result<PeerRef, String> {
+    if let Some(found) = session
+        .peer_ref(peer_id)
+        .await
+        .map_err(|e| format!("cannot read the Telegram session: {e}"))?
+    {
+        return Ok(found);
+    }
+    // Try the network: the peer has no cached access hash yet.
+    let peer = client
+        .resolve_peer(peer_id.to_ambient_ref())
+        .await
+        .map_err(|e| format!("cannot resolve the chat: {e}"))?;
+    let _ = peer;
+    session
+        .peer_ref(peer_id)
+        .await
+        .map_err(|e| format!("cannot read the Telegram session: {e}"))?
+        .ok_or_else(|| "the chat is not known to this account".to_string())
+}
+
+async fn send_text(
+    client: &Client,
+    peer: PeerRef,
+    text: &str,
+) -> Result<grammers_client::message::Message, String> {
+    let input = InputMessage::new().text(text.to_owned());
+    client
+        .send_message(peer, input)
+        .await
+        .map_err(|e| format!("cannot send the message: {e}"))
+}
+
+async fn send_file(
+    client: &Client,
+    peer: PeerRef,
+    path: &str,
+    caption: &str,
+) -> Result<grammers_client::message::Message, String> {
+    let metadata = tokio::fs::metadata(path)
+        .await
+        .map_err(|e| format!("cannot read the attachment {path:?}: {e}"))?;
+    if !metadata.is_file() {
+        return Err(format!("the attachment {path:?} is not a file"));
+    }
+    if metadata.len() == 0 {
+        return Err(format!("the attachment {path:?} is empty"));
+    }
+    let uploaded = client
+        .upload_file(path)
+        .await
+        .map_err(|e| format!("cannot upload the attachment {path:?}: {e}"))?;
+    let mime = mime_guess::from_path(path)
+        .first_or_octet_stream()
+        .essence_str()
+        .to_owned();
+    let mut input = InputMessage::new();
+    if !caption.is_empty() {
+        input = input.text(caption.to_owned());
+    }
+    // Normal photos become Telegram photos (inline preview); GIFs and
+    // everything else stay documents so animation and file bytes survive.
+    input = if matches!(mime.as_str(), "image/jpeg" | "image/png" | "image/webp") {
+        input.photo(uploaded)
+    } else {
+        input.file(uploaded)
+    };
+    client
+        .send_message(peer, input)
+        .await
+        .map_err(|e| format!("cannot send the attachment: {e}"))
+}
+
+async fn handle_send(
+    client: &Client,
+    session: &Arc<SqliteSession>,
+    params: &Value,
+) -> Result<Value, String> {
+    let message = params
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let mut files: Vec<String> = Vec::new();
+    if let Some(items) = params.get("attachments").and_then(Value::as_array) {
+        for item in items {
+            let path = match item {
+                Value::String(path) => path.clone(),
+                Value::Object(object) => object
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                _ => String::new(),
+            };
+            if !path.is_empty() {
+                files.push(path);
+            }
+        }
+    }
+    if message.trim().is_empty() && files.is_empty() {
+        return Err("the message is empty".into());
+    }
+    let peer_id = target_peer_id(params)?;
+    let peer_ref = peer_ref_for(client, session, peer_id).await?;
+
+    let mut first_timestamp: Option<i64> = None;
+    if files.is_empty() {
+        let sent = send_text(client, peer_ref, &message).await?;
+        first_timestamp = Some(envelope::message_timestamp(&sent));
+    } else {
+        for (index, path) in files.iter().enumerate() {
+            let caption = if index == 0 { message.as_str() } else { "" };
+            let sent = send_file(client, peer_ref, path, caption).await?;
+            if first_timestamp.is_none() {
+                first_timestamp = Some(envelope::message_timestamp(&sent));
+            }
+        }
+    }
+    Ok(json!({
+        "timestamp": first_timestamp.unwrap_or_else(envelope::now_ms),
+    }))
+}
+
+async fn handle_get_attachment(
+    client: &Client,
+    session: &Arc<SqliteSession>,
+    daemon: &Daemon,
+    params: &Value,
+) -> Result<Value, String> {
+    let id = param(params, &["id"]).ok_or("no attachment id given")?;
+    if let Some(bytes) = attachments::read_cached(&daemon.account, id) {
+        return Ok(json!({
+            "data": base64::engine::general_purpose::STANDARD.encode(bytes),
+        }));
+    }
+    let (peer_dialog_id, message_id, index) = attachments::parse_attachment_id(id)?;
+    if index != 0 {
+        return Err("the attachment no longer exists".into());
+    }
+    let peer_id = PeerId::from_bot_api_dialog_id(peer_dialog_id)
+        .ok_or_else(|| "the attachment no longer exists".to_string())?;
+    let peer_ref = peer_ref_for(client, session, peer_id).await?;
+    let messages = client
+        .get_messages_by_id(peer_ref, &[message_id])
+        .await
+        .map_err(|e| format!("cannot load the message for this attachment: {e}"))?;
+    let message = messages
+        .into_iter()
+        .flatten()
+        .next()
+        .ok_or_else(|| "the message with this attachment was deleted".to_string())?;
+    let (meta, media) = attachments::extract_attachment(&message, peer_dialog_id)
+        .ok_or_else(|| "the attachment no longer exists".to_string())?;
+    let staged = attachments::temp_path(&daemon.account, id)?;
+    client
+        .download_media(&media, &staged)
+        .await
+        .map_err(|e| format!("cannot download the attachment: {e}"))?;
+    let bytes = attachments::commit_download(&daemon.account, id, &staged)?;
+    attachments::store_meta(&daemon.account, id, &meta);
+    daemon.notify("attachmentDownloaded", json!({"id": id}));
+    Ok(json!({
+        "data": base64::engine::general_purpose::STANDARD.encode(bytes),
+    }))
+}
+
+fn handle_delete_attachment(daemon: &Daemon, params: &Value) -> Result<Value, String> {
+    let id = param(params, &["id"]).ok_or("no attachment id given")?;
+    attachments::delete_cached(&daemon.account, id);
+    Ok(json!({}))
+}
+
+fn full_name(first: &str, last: Option<&str>) -> String {
+    match last.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(last) => format!("{} {}", first.trim(), last).trim().to_string(),
+        None => first.trim().to_string(),
+    }
+}
+
+async fn list_groups(client: &Client, daemon: &Daemon) -> Result<Value, String> {
+    let own_key = envelope::direct_key(daemon.user_id);
+    let mut groups: Vec<Value> = Vec::new();
+    let mut dialogs = client.iter_dialogs();
+    loop {
+        let dialog = match dialogs
+            .next()
+            .await
+            .map_err(|e| format!("cannot load the Telegram chat list: {e}"))?
+        {
+            Some(dialog) => dialog,
+            None => break,
+        };
+        let peer = dialog.peer();
+        if matches!(peer.id().kind(), PeerKind::User) {
+            continue;
+        }
+        let Some(dialog_id) = peer.id().bot_api_dialog_id() else {
+            continue;
+        };
+        let title = peer.name().unwrap_or("Group").to_string();
+        let peer_ref = dialog.peer_ref();
+        let mut members: Vec<Value> = Vec::new();
+        let mut self_seen = false;
+        let mut participants = client.iter_participants(peer_ref);
+        let mut count = 0usize;
+        while count < 100 {
+            match participants.next().await {
+                Ok(Some(participant)) => {
+                    count += 1;
+                    let user_id = participant.user.id().bare_id().unwrap_or_default();
+                    let uuid = envelope::direct_key(user_id);
+                    if uuid == own_key {
+                        self_seen = true;
+                    }
+                    let name = participant.user.full_name();
+                    let name = if name.trim().is_empty() {
+                        participant
+                            .user
+                            .username()
+                            .map(|u| format!("@{u}"))
+                            .unwrap_or_else(|| uuid.clone())
+                    } else {
+                        name
+                    };
+                    let is_admin = matches!(
+                        participant.role,
+                        grammers_client::peer::Role::Admin(_)
+                            | grammers_client::peer::Role::Creator(_)
+                    );
+                    members.push(json!({
+                        "number": "",
+                        "uuid": uuid,
+                        "name": name,
+                        "isAdmin": is_admin,
+                    }));
+                }
+                Ok(None) => break,
+                Err(error) => {
+                    eprintln!("corvus-gram: cannot list group members: {error}");
+                    break;
+                }
+            }
+        }
+        // The own member carries our display name; without it the clients only
+        // know the account id (`tg:<id>`) and show that in the member list.
+        if !self_seen {
+            match client.get_me().await {
+                Ok(me) => {
+                    let name = me.full_name();
+                    let name = if name.trim().is_empty() {
+                        me.username()
+                            .map(|u| format!("@{u}"))
+                            .unwrap_or_else(|| own_key.clone())
+                    } else {
+                        name
+                    };
+                    members.push(json!({
+                        "number": "",
+                        "uuid": own_key,
+                        "name": name,
+                        "isAdmin": false,
+                    }));
+                }
+                Err(error) => {
+                    eprintln!("corvus-gram: cannot load the own member name: {error}");
+                }
+            }
+        }
+        groups.push(json!({
+            "id": format!("tg:{dialog_id}"),
+            "name": title,
+            "description": "",
+            "isMember": true,
+            "isBlocked": false,
+            "isArchived": false,
+            "members": members,
+        }));
+    }
+    Ok(Value::Array(groups))
+}
+
+struct Person {
+    name: String,
+    phone: String,
+    is_contact: bool,
+    is_chat: bool,
+    last_message: Option<Value>,
+}
+
+async fn list_contacts(
+    client: &Client,
+    session: &Arc<SqliteSession>,
+    daemon: &Daemon,
+) -> Result<Value, String> {
+    let own_id = daemon.user_id;
+    let mut people: BTreeMap<i64, Person> = BTreeMap::new();
+
+    match client
+        .invoke(&tl::functions::contacts::GetContacts { hash: 0 })
+        .await
+    {
+        Ok(tl::enums::contacts::Contacts::Contacts(contacts)) => {
+            let mut infos: Vec<PeerInfo> = Vec::new();
+            for user in &contacts.users {
+                if let tl::enums::User::User(raw) = user {
+                    if let Some(peer_id) = PeerId::user(raw.id) {
+                        let _ = peer_id;
+                        infos.push(PeerInfo::from(raw.clone()));
+                    }
+                }
+            }
+            if !infos.is_empty() {
+                let _ = session.cache_peers(infos).await;
+            }
+            for user in contacts.users {
+                let tl::enums::User::User(raw) = user else {
+                    continue;
+                };
+                if raw.id == own_id {
+                    continue;
+                }
+                let mut name = full_name(
+                    raw.first_name.as_deref().unwrap_or(""),
+                    raw.last_name.as_deref(),
+                );
+                if name.is_empty() {
+                    if let Some(username) = raw.username.as_deref() {
+                        name = format!("@{username}");
+                    }
+                }
+                if name.is_empty() {
+                    name = format!("tg:{}", raw.id);
+                }
+                let phone = raw.phone.clone().unwrap_or_default();
+                people.insert(
+                    raw.id,
+                    Person {
+                        name,
+                        phone,
+                        is_contact: true,
+                        is_chat: false,
+                        last_message: None,
+                    },
+                );
+            }
+        }
+        Ok(_) => {}
+        Err(error) => {
+            eprintln!("corvus-gram: cannot load contacts: {error}");
+        }
+    }
+
+    // Recent private chats also show up as contacts, even when the partner is
+    // not in the address book. Each dialog carries its newest message so Corvus
+    // can show the chat in the list without waiting for a new message to arrive.
+    let mut dialogs = client.iter_dialogs();
+    loop {
+        let dialog = match dialogs
+            .next()
+            .await
+            .map_err(|e| format!("cannot load the Telegram chat list: {e}"))?
+        {
+            Some(dialog) => dialog,
+            None => break,
+        };
+        let peer = dialog.peer();
+        let Peer::User(user) = peer else {
+            continue;
+        };
+        let Some(user_id) = user.id().bare_id() else {
+            continue;
+        };
+        if user_id == own_id {
+            continue;
+        }
+        let name = user.full_name().trim().to_string();
+        let name = if name.is_empty() {
+            user.username()
+                .map(|u| format!("@{u}"))
+                .unwrap_or_else(|| envelope::direct_key(user_id))
+        } else {
+            name
+        };
+        let phone = user.phone().unwrap_or_default().to_string();
+        let last_message = dialog
+            .last_message
+            .as_ref()
+            .and_then(|message| envelope::envelope_from_message(message, own_id));
+        let entry = people.entry(user_id).or_insert_with(|| Person {
+            name: name.clone(),
+            phone: phone.clone(),
+            is_contact: false,
+            is_chat: false,
+            last_message: None,
+        });
+        if entry.name.is_empty() || entry.name == format!("tg:{user_id}") {
+            entry.name = name;
+        }
+        if entry.phone.is_empty() {
+            entry.phone = phone;
+        }
+        entry.is_chat = true;
+        if last_message.is_some() {
+            entry.last_message = last_message;
+        }
+    }
+
+    let own_key = envelope::direct_key(own_id);
+    let entries: Vec<Value> = people
+        .into_iter()
+        .map(|(user_id, person)| {
+            let uuid = envelope::direct_key(user_id);
+            let mut entry = json!({
+                "number": person.phone,
+                "uuid": uuid,
+                "name": person.name,
+                "profileName": person.name,
+                "isBlocked": false,
+                "isHidden": false,
+                "isArchived": false,
+                "isContact": person.is_contact,
+                "isChat": person.is_chat,
+            });
+            if let Some(last_message) = person.last_message {
+                entry["lastMessage"] = last_message;
+            }
+            entry
+        })
+        .filter(|entry| entry["uuid"].as_str() != Some(own_key.as_str()))
+        .collect();
+    Ok(Value::Array(entries))
+}
+
+async fn get_history(
+    client: &Client,
+    session: &Arc<SqliteSession>,
+    daemon: &Daemon,
+    params: &Value,
+) -> Result<Value, String> {
+    let peer_id = target_peer_id(params)?;
+    let peer_ref = peer_ref_for(client, session, peer_id).await?;
+    let limit = params
+        .get("limit")
+        .and_then(Value::as_u64)
+        .unwrap_or(50)
+        .clamp(1, 100) as usize;
+    let mut messages = Vec::new();
+    let mut iterator = client.iter_messages(peer_ref).limit(limit);
+    while let Some(message) = iterator
+        .next()
+        .await
+        .map_err(|e| format!("cannot load the Telegram chat history: {e}"))?
+    {
+        if let Some(value) = envelope::envelope_from_message(&message, daemon.user_id) {
+            messages.push(value);
+        }
+    }
+    messages.reverse();
+    Ok(json!({"messages": messages}))
+}
+
+fn username_from_raw(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if let Some(pos) = trimmed.find("t.me/") {
+        let mut rest = &trimmed[pos + 5..];
+        rest = rest.split(['?', '#']).next().unwrap_or("");
+        rest = rest.trim_start_matches("s/");
+        if rest.starts_with('+') || rest.starts_with("joinchat/") {
+            return Err("this is an invite link; use Join group instead".into());
+        }
+        let name = rest.split('/').next().unwrap_or("").trim_start_matches('@');
+        if name.is_empty() {
+            return Err("the Telegram link has no username".into());
+        }
+        return Ok(name.to_string());
+    }
+    let name = trimmed.trim_start_matches('@');
+    if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return Err(format!("not a valid Telegram username: {raw:?}"));
+    }
+    Ok(name.to_string())
+}
+
+fn looks_like_phone(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if let Some(rest) = trimmed.strip_prefix('+') {
+        return rest
+            .chars()
+            .all(|c| c.is_ascii_digit() || c == ' ' || c == '-' || c == '(' || c == ')');
+    }
+    trimmed
+        .chars()
+        .all(|c| c.is_ascii_digit() || c == ' ' || c == '-' || c == '(' || c == ')')
+        && trimmed.chars().filter(|c| c.is_ascii_digit()).count() >= 6
+}
+
+fn normalize_phone(raw: &str) -> Result<String, String> {
+    let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
+    if digits.len() < 6 || digits.len() > 15 {
+        return Err("not a valid phone number".into());
+    }
+    Ok(format!("+{digits}"))
+}
+
+fn peer_response(peer: &Peer) -> Value {
+    match peer {
+        Peer::User(user) => {
+            let user_id = user.id().bare_id().unwrap_or_default();
+            let mut name = user.full_name();
+            if name.trim().is_empty() {
+                name = user
+                    .username()
+                    .map(|u| format!("@{u}"))
+                    .unwrap_or_else(|| envelope::direct_key(user_id));
+            }
+            json!({
+                "uuid": envelope::direct_key(user_id),
+                "name": name,
+                "profileName": name,
+            })
+        }
+        other => {
+            let dialog_id = other.id().bot_api_dialog_id().unwrap_or_default();
+            json!({
+                "roomId": format!("tg:{dialog_id}"),
+                "name": other.name().unwrap_or("Group"),
+            })
+        }
+    }
+}
+
+fn name_from_raw_user(user: &tl::types::User) -> String {
+    let mut name = full_name(
+        user.first_name.as_deref().unwrap_or(""),
+        user.last_name.as_deref(),
+    );
+    if name.is_empty() {
+        if let Some(username) = user.username.as_deref() {
+            name = format!("@{username}");
+        }
+    }
+    if name.is_empty() {
+        name = envelope::direct_key(user.id);
+    }
+    name
+}
+
+async fn resolve_peer_key(
+    client: &Client,
+    session: &Arc<SqliteSession>,
+    raw: &str,
+) -> Result<Value, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("no username or phone number given".into());
+    }
+    if trimmed.starts_with("tg:") || trimmed.starts_with("g:tg:") {
+        let peer_id = parse_peer_key(trimmed)?;
+        let peer_ref = peer_ref_for(client, session, peer_id).await?;
+        return Ok(match peer_id.kind() {
+            PeerKind::User => json!({
+                "uuid": envelope::direct_key(peer_id.bare_id().unwrap_or_default()),
+                "name": "",
+                "profileName": "",
+            }),
+            _ => json!({
+                "roomId": format!("tg:{}", peer_ref.id.bot_api_dialog_id().unwrap_or_default()),
+                "name": "",
+            }),
+        });
+    }
+    if looks_like_phone(trimmed) {
+        let phone = normalize_phone(trimmed)?;
+        let resolved = client
+            .invoke(&tl::functions::contacts::ResolvePhone {
+                phone: phone.trim_start_matches('+').to_string(),
+            })
+            .await
+            .map_err(|e| format!("cannot find a Telegram user with this phone number: {e}"))?;
+        let tl::enums::contacts::ResolvedPeer::Peer(resolved) = resolved;
+        let mut infos: Vec<PeerInfo> = Vec::new();
+        for user in &resolved.users {
+            infos.push(PeerInfo::from(user.clone()));
+        }
+        for chat in &resolved.chats {
+            infos.push(PeerInfo::from(chat.clone()));
+        }
+        if !infos.is_empty() {
+            let _ = session.cache_peers(infos).await;
+        }
+        return match resolved.peer {
+            tl::enums::Peer::User(user) => {
+                let user_id = user.user_id;
+                let raw_user = resolved.users.iter().find_map(|u| match u {
+                    tl::enums::User::User(raw) if raw.id == user_id => Some(raw),
+                    _ => None,
+                });
+                let name = raw_user
+                    .map(name_from_raw_user)
+                    .unwrap_or_else(|| envelope::direct_key(user_id));
+                Ok(json!({
+                    "uuid": envelope::direct_key(user_id),
+                    "name": name,
+                    "profileName": name,
+                }))
+            }
+            tl::enums::Peer::Chat(peer_chat) => {
+                let chat_id = peer_chat.chat_id;
+                let peer_id = PeerId::chat(chat_id)
+                    .ok_or_else(|| "the phone number belongs to an invalid chat".to_string())?;
+                let title = resolved
+                    .chats
+                    .iter()
+                    .find_map(|chat| match chat {
+                        tl::enums::Chat::Chat(raw) if raw.id == chat_id => Some(raw.title.clone()),
+                        tl::enums::Chat::Forbidden(raw) if raw.id == chat_id => {
+                            Some(raw.title.clone())
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| "Group".into());
+                Ok(json!({
+                    "roomId": format!("tg:{}", peer_id.bot_api_dialog_id().unwrap_or_default()),
+                    "name": title,
+                }))
+            }
+            tl::enums::Peer::Channel(peer_channel) => {
+                let channel_id = peer_channel.channel_id;
+                let peer_id = PeerId::channel(channel_id)
+                    .ok_or_else(|| "the phone number belongs to an invalid channel".to_string())?;
+                let title = resolved
+                    .chats
+                    .iter()
+                    .find_map(|chat| match chat {
+                        tl::enums::Chat::Channel(raw) if raw.id == channel_id => {
+                            Some(raw.title.clone())
+                        }
+                        tl::enums::Chat::ChannelForbidden(raw) if raw.id == channel_id => {
+                            Some(raw.title.clone())
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| "Group".into());
+                Ok(json!({
+                    "roomId": format!("tg:{}", peer_id.bot_api_dialog_id().unwrap_or_default()),
+                    "name": title,
+                }))
+            }
+        };
+    }
+    let username = username_from_raw(trimmed)?;
+    let peer = client
+        .resolve_username(&username)
+        .await
+        .map_err(|e| format!("cannot look up @{username}: {e}"))?
+        .ok_or_else(|| format!("no Telegram user or group named @{username}"))?;
+    Ok(peer_response(&peer))
+}
+
+async fn resolve_input_user(
+    client: &Client,
+    session: &Arc<SqliteSession>,
+    raw: &str,
+) -> Result<tl::enums::InputUser, String> {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("tg:") {
+        let user_id: i64 = rest
+            .parse()
+            .map_err(|_| format!("not a Telegram user id: {raw:?}"))?;
+        let peer_id =
+            PeerId::user(user_id).ok_or_else(|| format!("not a Telegram user id: {raw:?}"))?;
+        let peer_ref = peer_ref_for(client, session, peer_id).await?;
+        return Ok(peer_ref.into());
+    }
+    if looks_like_phone(trimmed) {
+        let phone = normalize_phone(trimmed)?;
+        let resolved = client
+            .invoke(&tl::functions::contacts::ResolvePhone {
+                phone: phone.trim_start_matches('+').to_string(),
+            })
+            .await
+            .map_err(|e| format!("cannot find a Telegram user with this phone number: {e}"))?;
+        let tl::enums::contacts::ResolvedPeer::Peer(resolved) = resolved;
+        let mut infos: Vec<PeerInfo> = Vec::new();
+        for user in &resolved.users {
+            infos.push(PeerInfo::from(user.clone()));
+        }
+        if !infos.is_empty() {
+            let _ = session.cache_peers(infos).await;
+        }
+        if let tl::enums::Peer::User(user) = resolved.peer {
+            let peer_id =
+                PeerId::user(user.user_id).ok_or_else(|| "invalid Telegram user".to_string())?;
+            let peer_ref = peer_ref_for(client, session, peer_id).await?;
+            return Ok(peer_ref.into());
+        }
+        return Err(format!("{raw:?} is not a Telegram user"));
+    }
+    let username = username_from_raw(trimmed)?;
+    let peer = client
+        .resolve_username(&username)
+        .await
+        .map_err(|e| format!("cannot look up @{username}: {e}"))?
+        .ok_or_else(|| format!("no Telegram user named @{username}"))?;
+    match peer {
+        Peer::User(user) => {
+            let peer_id = user.id();
+            let peer_ref = peer_ref_for(client, session, peer_id).await?;
+            Ok(peer_ref.into())
+        }
+        _ => Err(format!("@{username} is not a personal Telegram account")),
+    }
+}
+
+fn chat_from_updates(updates: &tl::enums::Updates) -> Option<(i64, String)> {
+    let chats: &[tl::enums::Chat] = match updates {
+        tl::enums::Updates::Updates(raw) => &raw.chats,
+        tl::enums::Updates::Combined(raw) => &raw.chats,
+        _ => &[],
+    };
+    for chat in chats {
+        match chat {
+            tl::enums::Chat::Chat(raw) => {
+                if let Some(peer_id) = PeerId::chat(raw.id) {
+                    return Some((
+                        peer_id.bot_api_dialog_id().unwrap_or_default(),
+                        raw.title.clone(),
+                    ));
+                }
+            }
+            tl::enums::Chat::Forbidden(raw) => {
+                if let Some(peer_id) = PeerId::chat(raw.id) {
+                    return Some((
+                        peer_id.bot_api_dialog_id().unwrap_or_default(),
+                        raw.title.clone(),
+                    ));
+                }
+            }
+            tl::enums::Chat::Channel(raw) => {
+                if let Some(peer_id) = PeerId::channel(raw.id) {
+                    return Some((
+                        peer_id.bot_api_dialog_id().unwrap_or_default(),
+                        raw.title.clone(),
+                    ));
+                }
+            }
+            tl::enums::Chat::ChannelForbidden(raw) => {
+                if let Some(peer_id) = PeerId::channel(raw.id) {
+                    return Some((
+                        peer_id.bot_api_dialog_id().unwrap_or_default(),
+                        raw.title.clone(),
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+async fn find_group_by_title(client: &Client, title: &str) -> Option<(i64, String)> {
+    let mut dialogs = client.iter_dialogs();
+    let mut found: Option<(i64, String)> = None;
+    while let Ok(Some(dialog)) = dialogs.next().await {
+        let peer = dialog.peer();
+        if matches!(peer.id().kind(), PeerKind::User) {
+            continue;
+        }
+        if peer.name() == Some(title) {
+            if let Some(dialog_id) = peer.id().bot_api_dialog_id() {
+                found = Some((dialog_id, title.to_string()));
+            }
+        }
+    }
+    found
+}
+
+async fn join_room(
+    client: &Client,
+    session: &Arc<SqliteSession>,
+    daemon: &Daemon,
+    params: &Value,
+) -> Result<Value, String> {
+    let raw = param(params, &["roomId", "link", "username", "room", "uri"])
+        .ok_or("no group or link given")?;
+    let trimmed = raw.trim();
+
+    // An internal group id, e.g. an existing entry from the chat list.
+    if trimmed.starts_with("tg:-") && trimmed[4..].chars().all(|c| c.is_ascii_digit()) {
+        let peer_id = parse_peer_key(trimmed)?;
+        let peer_ref = peer_ref_for(client, session, peer_id).await?;
+        if matches!(peer_id.kind(), PeerKind::Channel) {
+            match client.join_chat(peer_ref).await {
+                Ok(_) => {}
+                Err(error) if error.is("USER_ALREADY_PARTICIPANT") => {}
+                Err(error) => return Err(format!("cannot join the group: {error}")),
+            }
+        }
+        let dialog_id = peer_id.bot_api_dialog_id().unwrap_or_default();
+        daemon.notify("roomsChanged", json!({}));
+        return Ok(json!({
+            "roomId": format!("tg:{dialog_id}"),
+            "name": "",
+        }));
+    }
+
+    // Invite links (`t.me/+hash`, `t.me/joinchat/hash`, `tg://join?invite=`).
+    let lower = trimmed.to_ascii_lowercase();
+    let invite = lower.contains("joinchat/")
+        || lower.contains("t.me/+")
+        || lower.contains("telegram.me/+")
+        || lower.contains("tg://join");
+    if invite {
+        let url = if lower.starts_with("http://") || lower.starts_with("https://") {
+            trimmed.to_string()
+        } else if lower.starts_with("t.me/") || lower.starts_with("telegram.me/") {
+            format!("https://{trimmed}")
+        } else {
+            trimmed.to_string()
+        };
+        let joined = client
+            .accept_invite_link(&url)
+            .await
+            .map_err(|e| format!("cannot join the group by invite link: {e}"))?;
+        let peer = joined.ok_or_else(|| "the invite link did not return a group".to_string())?;
+        daemon.notify("roomsChanged", json!({}));
+        return Ok(peer_response(&peer));
+    }
+
+    let username = username_from_raw(trimmed)?;
+    let peer = client
+        .resolve_username(&username)
+        .await
+        .map_err(|e| format!("cannot look up @{username}: {e}"))?
+        .ok_or_else(|| format!("no Telegram group or user named @{username}"))?;
+    if let Peer::User(_) = &peer {
+        return Ok(peer_response(&peer));
+    }
+    let peer_id = peer.id();
+    if matches!(peer_id.kind(), PeerKind::Channel) {
+        let peer_ref = peer_ref_for(client, session, peer_id).await?;
+        match client.join_chat(peer_ref).await {
+            Ok(_) => {}
+            Err(error) if error.is("USER_ALREADY_PARTICIPANT") => {}
+            Err(error) => return Err(format!("cannot join the group: {error}")),
+        }
+    }
+    daemon.notify("roomsChanged", json!({}));
+    Ok(peer_response(&peer))
+}
+
+async fn create_room(
+    client: &Client,
+    session: &Arc<SqliteSession>,
+    daemon: &Daemon,
+    params: &Value,
+) -> Result<Value, String> {
+    let title = param(params, &["name", "title", "roomName", "subject"])
+        .ok_or("a group needs a name")?
+        .to_string();
+    let about = param(params, &["topic", "description", "about"])
+        .unwrap_or("")
+        .to_string();
+    let mut member_names: Vec<String> = Vec::new();
+    match params
+        .get("members")
+        .or_else(|| params.get("recipients"))
+        .or_else(|| params.get("users"))
+    {
+        Some(Value::Array(items)) => {
+            for item in items {
+                let value = match item {
+                    Value::String(text) => text.trim().to_string(),
+                    Value::Object(object) => object
+                        .get("username")
+                        .or_else(|| object.get("number"))
+                        .or_else(|| object.get("uuid"))
+                        .or_else(|| object.get("id"))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .trim()
+                        .to_string(),
+                    _ => String::new(),
+                };
+                if !value.is_empty() {
+                    member_names.push(value);
+                }
+            }
+        }
+        Some(Value::String(text)) => {
+            for part in text.split([',', ';', '\n']) {
+                let part = part.trim();
+                if !part.is_empty() {
+                    member_names.push(part.to_string());
+                }
+            }
+        }
+        _ => {}
+    }
+
+    let mut input_users: Vec<tl::enums::InputUser> = Vec::new();
+    for raw in &member_names {
+        input_users.push(resolve_input_user(client, session, raw).await?);
+    }
+
+    let created: Option<(i64, String)> = if !input_users.is_empty() {
+        let result = client
+            .invoke(&tl::functions::messages::CreateChat {
+                users: input_users,
+                title: title.clone(),
+                ttl_period: None,
+            })
+            .await
+            .map_err(|e| format!("cannot create the group: {e}"))?;
+        match result {
+            tl::enums::messages::InvitedUsers::Users(users) => chat_from_updates(&users.updates),
+        }
+    } else {
+        let updates = client
+            .invoke(&tl::functions::channels::CreateChannel {
+                broadcast: false,
+                megagroup: true,
+                for_import: false,
+                forum: false,
+                title: title.clone(),
+                about: about.clone(),
+                geo_point: None,
+                address: None,
+                ttl_period: None,
+            })
+            .await
+            .map_err(|e| format!("cannot create the group: {e}"))?;
+        chat_from_updates(&updates)
+    };
+
+    let (dialog_id, name) = match created {
+        Some(found) => found,
+        None => find_group_by_title(client, &title)
+            .await
+            .ok_or_else(|| "the group was created but could not be found".to_string())?,
+    };
+    daemon.notify("roomsChanged", json!({}));
+    Ok(json!({
+        "roomId": format!("tg:{dialog_id}"),
+        "name": name,
+    }))
+}
+
+async fn leave_room(
+    client: &Client,
+    session: &Arc<SqliteSession>,
+    daemon: &Daemon,
+    params: &Value,
+) -> Result<Value, String> {
+    let raw = param(params, &["roomId", "room"]).ok_or("no group given")?;
+    let peer_id = parse_peer_key(raw)?;
+    let peer_ref = peer_ref_for(client, session, peer_id).await?;
+    client
+        .delete_dialog(peer_ref)
+        .await
+        .map_err(|e| format!("cannot leave the group: {e}"))?;
+    daemon.notify("roomsChanged", json!({}));
+    Ok(json!({}))
+}
+
+async fn download_profile_photo(
+    client: &Client,
+    session: &Arc<SqliteSession>,
+    user_id: PeerId,
+) -> Result<Option<Vec<u8>>, String> {
+    let Some(peer_ref) = session
+        .peer_ref(user_id)
+        .await
+        .map_err(|e| format!("cannot read the Telegram session: {e}"))?
+    else {
+        return Ok(None);
+    };
+    let mut photos = client.iter_profile_photos(peer_ref);
+    let Some(photo) = photos
+        .next()
+        .await
+        .map_err(|e| format!("cannot load the profile photo: {e}"))?
+    else {
+        return Ok(None);
+    };
+    let mut bytes: Vec<u8> = Vec::new();
+    let mut download = client.iter_download(&photo);
+    while let Some(chunk) = download
+        .next()
+        .await
+        .map_err(|e| format!("cannot download the profile photo: {e}"))?
+    {
+        if bytes.len() + chunk.len() > MAX_AVATAR_BYTES {
+            return Err("the profile photo is too large".into());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(Some(bytes))
+}
+
+async fn get_profile(
+    client: &Client,
+    session: &Arc<SqliteSession>,
+    daemon: &Daemon,
+) -> Result<Value, String> {
+    let me = client
+        .get_me()
+        .await
+        .map_err(|e| format!("cannot load the Telegram profile: {e}"))?;
+    let user_id = me.id().bare_id().unwrap_or(daemon.user_id);
+    let name = me.full_name();
+    let mut profile = json!({
+        "name": name,
+        "displayName": name,
+        "account": daemon.account,
+    });
+    match download_profile_photo(client, session, me.id()).await {
+        Ok(Some(bytes)) if !bytes.is_empty() => {
+            profile["avatar"] = json!(base64::engine::general_purpose::STANDARD.encode(bytes));
+        }
+        Ok(_) => {}
+        Err(error) => eprintln!("corvus-gram: cannot read the profile photo: {error}"),
+    }
+    let _ = user_id;
+    Ok(profile)
+}
+
+async fn update_profile(
+    client: &Client,
+    session: &Arc<SqliteSession>,
+    params: &Value,
+) -> Result<Value, String> {
+    let remove = params
+        .get("removeAvatar")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let display_name = params
+        .get("displayName")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    let avatar = params
+        .get("avatar")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    if !remove && display_name.is_none() && avatar.is_none() {
+        return Err("nothing to change in the profile".into());
+    }
+
+    if remove {
+        let me = client
+            .get_me()
+            .await
+            .map_err(|e| format!("cannot load the Telegram profile: {e}"))?;
+        let Some(peer_ref) = session
+            .peer_ref(me.id())
+            .await
+            .map_err(|e| format!("cannot read the Telegram session: {e}"))?
+        else {
+            return Ok(json!({}));
+        };
+        let mut photos = client.iter_profile_photos(peer_ref);
+        let mut ids: Vec<tl::enums::InputPhoto> = Vec::new();
+        loop {
+            match photos.next().await {
+                Ok(Some(photo)) => ids.push(photo.to_raw_input_photo()),
+                Ok(None) => break,
+                Err(error) => {
+                    eprintln!("corvus-gram: cannot list profile photos: {error}");
+                    break;
+                }
+            }
+        }
+        if !ids.is_empty() {
+            client
+                .invoke(&tl::functions::photos::DeletePhotos { id: ids })
+                .await
+                .map_err(|e| format!("cannot remove the profile photo: {e}"))?;
+        }
+    }
+
+    if let Some(name) = display_name {
+        let mut parts = name.splitn(2, char::is_whitespace);
+        let first = parts.next().unwrap_or("").trim().to_string();
+        if first.is_empty() {
+            return Err("the display name is empty".into());
+        }
+        let last = parts.next().unwrap_or("").trim().to_string();
+        client
+            .invoke(&tl::functions::account::UpdateProfile {
+                first_name: Some(first),
+                last_name: Some(last),
+                about: None,
+            })
+            .await
+            .map_err(|e| format!("cannot update the display name: {e}"))?;
+    }
+
+    if let Some(path) = avatar {
+        let metadata = tokio::fs::metadata(&path)
+            .await
+            .map_err(|e| format!("cannot read the avatar image {path:?}: {e}"))?;
+        if !metadata.is_file() {
+            return Err("the avatar path is not a file".into());
+        }
+        if metadata.len() == 0 {
+            return Err("the avatar image is empty".into());
+        }
+        let uploaded = client
+            .upload_file(&path)
+            .await
+            .map_err(|e| format!("cannot upload the avatar image: {e}"))?;
+        client
+            .invoke(&tl::functions::photos::UploadProfilePhoto {
+                fallback: false,
+                bot: None,
+                file: Some(uploaded.raw),
+                video: None,
+                video_start_ts: None,
+                video_emoji_markup: None,
+            })
+            .await
+            .map_err(|e| format!("cannot set the avatar image: {e}"))?;
+    }
+    Ok(json!({}))
+}
+
+async fn history_import_status(client: &Client, daemon: &Daemon) -> Result<Value, String> {
+    if accounts::history_import_completed(&daemon.account) {
+        return Ok(json!({"available": false, "completed": true}));
+    }
+    let mut guard = daemon.history_import.lock().await;
+    if guard.is_none() {
+        *guard = Some(HistoryImportState::start(client, daemon.user_id).await?);
+    }
+    let state = guard.as_ref().ok_or("the history import is not ready")?;
+    Ok(json!({
+        "available": true,
+        "completed": false,
+        "totalChats": state.total_chats,
+        "doneChats": state.done_chats,
+        "doneMessages": state.done_messages,
+        "done": state.finished,
+    }))
+}
+
+async fn fetch_history_import(
+    client: &Client,
+    daemon: &Daemon,
+    params: &Value,
+) -> Result<Value, String> {
+    let limit = params
+        .get("limit")
+        .and_then(Value::as_u64)
+        .unwrap_or(500)
+        .clamp(1, 2000) as usize;
+    let mut guard = daemon.history_import.lock().await;
+    if guard.is_none() {
+        *guard = Some(HistoryImportState::start(client, daemon.user_id).await?);
+    }
+    let state = guard.as_mut().ok_or("the history import is not ready")?;
+    let mut messages = Vec::new();
+    while messages.len() < limit && !state.finished {
+        if state.current.is_none() {
+            if state.next_chat >= state.chats.len() {
+                state.finished = true;
+                break;
+            }
+            let peer_ref = state.chats[state.next_chat].peer_ref;
+            state.current = Some(client.iter_messages(peer_ref));
+        }
+        let next = match state.current.as_mut() {
+            Some(iterator) => iterator
+                .next()
+                .await
+                .map_err(|e| format!("cannot load the Telegram chat history: {e}"))?,
+            None => None,
+        };
+        match next {
+            Some(message) => {
+                if let Some(value) = envelope::envelope_from_message(&message, daemon.user_id) {
+                    messages.push(value);
+                    state.done_messages += 1;
+                }
+            }
+            None => {
+                state.current = None;
+                state.next_chat += 1;
+                state.done_chats = state.next_chat;
+            }
+        }
+    }
+    if state.current.is_none() && state.next_chat >= state.chats.len() {
+        state.finished = true;
+    }
+    Ok(json!({
+        "messages": messages,
+        "done": state.finished,
+        "doneChats": state.done_chats,
+        "totalChats": state.total_chats,
+        "doneMessages": state.done_messages,
+    }))
+}
+
+async fn complete_history_import(daemon: &Daemon) -> Result<Value, String> {
+    accounts::mark_history_import_completed(&daemon.account)?;
+    let mut guard = daemon.history_import.lock().await;
+    *guard = None;
+    Ok(json!({}))
+}
+
+async fn handle_rpc(
+    client: &Client,
+    session: &Arc<SqliteSession>,
+    daemon: &Daemon,
+    request: protocol::Request,
+) -> Result<Value, String> {
+    let params = &request.params;
+    match request.method.as_str() {
+        "send" => handle_send(client, session, params).await,
+        "getAttachment" | "downloadAttachment" => {
+            handle_get_attachment(client, session, daemon, params).await
+        }
+        "deleteAttachment" => handle_delete_attachment(daemon, params),
+        "listGroups" => list_groups(client, daemon).await,
+        "listContacts" => list_contacts(client, session, daemon).await,
+        "getHistory" => get_history(client, session, daemon, params).await,
+        "historyImportStatus" => history_import_status(client, daemon).await,
+        "fetchHistoryImport" => fetch_history_import(client, daemon, params).await,
+        "completeHistoryImport" => complete_history_import(daemon).await,
+        "resolvePeer" => {
+            let raw = param(
+                params,
+                &["username", "recipient", "uri", "number", "peer", "address"],
+            )
+            .ok_or("no username or phone number given")?;
+            resolve_peer_key(client, session, raw).await
+        }
+        "joinRoom" => join_room(client, session, daemon, params).await,
+        "createRoom" => create_room(client, session, daemon, params).await,
+        "leaveRoom" => leave_room(client, session, daemon, params).await,
+        "getProfile" => get_profile(client, session, daemon).await,
+        "updateProfile" => update_profile(client, session, params).await,
+        "getAvatar" => Ok(json!({})),
+        "sendTyping" => Ok(json!({})),
+        "listIdentities" => Ok(json!([])),
+        other => Err(format!(
+            "method {other:?} is not supported in Telegram chats"
+        )),
+    }
+}
