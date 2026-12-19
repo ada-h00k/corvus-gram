@@ -16,8 +16,20 @@ use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::mpsc;
+
+/// Writes one event line to stdout right away. The final event of a login must
+/// be on the pipe before `run` returns and the async runtime is dropped; a
+/// background writer task would lose it.
+fn write_event(event: &Value) {
+    use std::io::Write;
+    let mut line = event.to_string();
+    line.push('\n');
+    let mut stdout = std::io::stdout().lock();
+    let _ = stdout.write_all(line.as_bytes());
+    let _ = stdout.flush();
+}
 
 struct ClientState {
     client: Client,
@@ -59,12 +71,11 @@ struct Login {
     pending_phone: Option<(String, grammers_client::client::LoginToken)>,
     pending_password: Option<grammers_client::client::PasswordToken>,
     phone_number: Option<String>,
-    out: mpsc::UnboundedSender<Value>,
 }
 
 impl Login {
     fn emit(&self, event: Value) {
-        let _ = self.out.send(event);
+        write_event(&event);
     }
 
     fn emit_error(&self, field: &str, message: impl Into<String>, fatal: bool) {
@@ -391,25 +402,11 @@ async fn finish_authorized(
 
 pub async fn run() -> Result<(), String> {
     accounts::cleanup_stale_login_sessions();
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Value>();
-    tokio::spawn(async move {
-        let mut stdout = tokio::io::stdout();
-        while let Some(value) = out_rx.recv().await {
-            let mut line = value.to_string();
-            line.push('\n');
-            if stdout.write_all(line.as_bytes()).await.is_err() {
-                break;
-            }
-            if stdout.flush().await.is_err() {
-                break;
-            }
-        }
-    });
 
     let creds = match accounts::load_api_credentials() {
         Ok(creds) => creds,
         Err(error) => {
-            let _ = out_tx.send(json!({
+            write_event(&json!({
                 "event": "error",
                 "field": "api",
                 "message": error,
@@ -418,7 +415,7 @@ pub async fn run() -> Result<(), String> {
             return Ok(());
         }
     };
-    let _ = out_tx.send(json!({
+    write_event(&json!({
         "event": "ready",
         "needApi": creds.is_none(),
     }));
@@ -432,7 +429,6 @@ pub async fn run() -> Result<(), String> {
         pending_phone: None,
         pending_password: None,
         phone_number: None,
-        out: out_tx,
     };
 
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<Option<Value>>();
