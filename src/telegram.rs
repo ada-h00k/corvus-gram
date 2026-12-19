@@ -424,14 +424,14 @@ async fn handle_get_attachment(
     params: &Value,
 ) -> Result<Value, String> {
     let id = param(params, &["id"]).ok_or("no attachment id given")?;
+    let (peer_dialog_id, message_id, index) = attachments::parse_attachment_id(id)?;
+    if index != 0 {
+        return Err("the attachment no longer exists".into());
+    }
     if let Some(bytes) = attachments::read_cached(&daemon.account, id) {
         return Ok(json!({
             "data": base64::engine::general_purpose::STANDARD.encode(bytes),
         }));
-    }
-    let (peer_dialog_id, message_id, index) = attachments::parse_attachment_id(id)?;
-    if index != 0 {
-        return Err("the attachment no longer exists".into());
     }
     let peer_id = PeerId::from_bot_api_dialog_id(peer_dialog_id)
         .ok_or_else(|| "the attachment no longer exists".to_string())?;
@@ -447,11 +447,46 @@ async fn handle_get_attachment(
         .ok_or_else(|| "the message with this attachment was deleted".to_string())?;
     let (meta, media) = attachments::extract_attachment(&message, peer_dialog_id)
         .ok_or_else(|| "the attachment no longer exists".to_string())?;
+    if let Some(size) = meta["size"].as_u64() {
+        if size > attachments::MAX_ATTACHMENT_BYTES {
+            return Err("the attachment is too large".into());
+        }
+    }
     let staged = attachments::temp_path(&daemon.account, id)?;
-    client
-        .download_media(&media, &staged)
+    let mut file = tokio::fs::File::create(&staged)
         .await
-        .map_err(|e| format!("cannot download the attachment: {e}"))?;
+        .map_err(|e| format!("cannot create the attachment file: {e}"))?;
+    let mut download = client.iter_download(&media);
+    let mut total: u64 = 0;
+    loop {
+        match download.next().await {
+            Ok(Some(chunk)) => {
+                total = total.saturating_add(chunk.len() as u64);
+                if total > attachments::MAX_ATTACHMENT_BYTES {
+                    drop(file);
+                    let _ = tokio::fs::remove_file(&staged).await;
+                    return Err("the attachment is too large".into());
+                }
+                if let Err(error) = file.write_all(&chunk).await {
+                    drop(file);
+                    let _ = tokio::fs::remove_file(&staged).await;
+                    return Err(format!("cannot store the downloaded attachment: {error}"));
+                }
+            }
+            Ok(None) => break,
+            Err(error) => {
+                drop(file);
+                let _ = tokio::fs::remove_file(&staged).await;
+                return Err(format!("cannot download the attachment: {error}"));
+            }
+        }
+    }
+    if let Err(error) = file.flush().await {
+        drop(file);
+        let _ = tokio::fs::remove_file(&staged).await;
+        return Err(format!("cannot store the downloaded attachment: {error}"));
+    }
+    drop(file);
     let bytes = attachments::commit_download(&daemon.account, id, &staged)?;
     attachments::store_meta(&daemon.account, id, &meta);
     daemon.notify("attachmentDownloaded", json!({"id": id}));
@@ -462,6 +497,7 @@ async fn handle_get_attachment(
 
 fn handle_delete_attachment(daemon: &Daemon, params: &Value) -> Result<Value, String> {
     let id = param(params, &["id"]).ok_or("no attachment id given")?;
+    attachments::parse_attachment_id(id)?;
     attachments::delete_cached(&daemon.account, id);
     Ok(json!({}))
 }

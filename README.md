@@ -28,9 +28,11 @@ Telegram requires an API ID and API hash from
 
 1. the runtime environment variables `CORVUS_GRAM_API_ID` and
    `CORVUS_GRAM_API_HASH` (the older `CORVUS_TELEGRAM_*` names still work);
-2. the same variables at build time;
-3. `api.json` in the data directory (`0600`), which the Corvus login dialog
+2. `api.json` in the data directory (`0600`), which the Corvus login dialog
    writes after you enter the values there.
+
+The credentials are never embedded at build time, so the API hash does not
+end up in the executable.
 
 If none is set, `corvus-gram login` reports `ready` with `needApi: true`
 and the access points wait until the credentials are supplied.

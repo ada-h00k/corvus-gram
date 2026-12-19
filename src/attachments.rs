@@ -10,6 +10,10 @@ use grammers_client::message::Message;
 use serde_json::{json, Value};
 use std::path::Path;
 
+/// Largest attachment corvus-gram downloads and returns to Corvus. Corvus
+/// applies the same 100 MB limit to attachments.
+pub const MAX_ATTACHMENT_BYTES: u64 = 100 * 1024 * 1024;
+
 /// Stable attachment id: chat, message and media index.
 pub fn attachment_id(peer_dialog_id: i64, message_id: i32, index: usize) -> String {
     format!("tg_{peer_dialog_id}_{message_id}_{index}")
@@ -151,6 +155,10 @@ pub fn delete_cached(account: &str, id: &str) {
 /// Reads the cached bytes, if they were downloaded before.
 pub fn read_cached(account: &str, id: &str) -> Option<Vec<u8>> {
     let path = crate::accounts::attachment_cache_path(account, id).ok()?;
+    let metadata = std::fs::metadata(&path).ok()?;
+    if metadata.len() > MAX_ATTACHMENT_BYTES {
+        return None;
+    }
     std::fs::read(path).ok()
 }
 
@@ -162,6 +170,12 @@ pub fn temp_path(account: &str, id: &str) -> Result<std::path::PathBuf, String> 
 
 /// Moves a finished download from its staging file into the cache.
 pub fn commit_download(account: &str, id: &str, staged: &Path) -> Result<Vec<u8>, String> {
+    let metadata = std::fs::metadata(staged)
+        .map_err(|e| format!("cannot read the downloaded attachment: {e}"))?;
+    if metadata.len() > MAX_ATTACHMENT_BYTES {
+        let _ = std::fs::remove_file(staged);
+        return Err("the attachment is too large".into());
+    }
     let bytes =
         std::fs::read(staged).map_err(|e| format!("cannot read the downloaded attachment: {e}"))?;
     let target = crate::accounts::attachment_cache_path(account, id)?;
@@ -201,5 +215,19 @@ mod tests {
         assert!(parse_attachment_id("xmpp_123").is_err());
         assert!(parse_attachment_id("tg_1_x_0").is_err());
         assert!(parse_attachment_id("tg_1_2").is_err());
+    }
+
+    #[test]
+    fn path_traversal_ids_are_rejected() {
+        for bad in [
+            "tg_1_2_3/../../x",
+            "tg_1_2_3.json",
+            "../tg_1_2_3",
+            "/tmp/tg_1_2_3",
+            "tg_1_2_3\\..\\x",
+            "tg_1_2_3\0",
+        ] {
+            assert!(parse_attachment_id(bad).is_err(), "{bad:?} must fail");
+        }
     }
 }

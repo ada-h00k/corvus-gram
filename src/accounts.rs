@@ -72,12 +72,17 @@ pub fn attachments_dir(account: &str) -> Result<PathBuf, String> {
 }
 
 /// Metadata JSON of one attachment (`attachments/<id>.json`).
+/// Rejects ids that are not in the fixed `tg_<number>_<number>_<number>` form
+/// so an id can never escape the attachments directory.
 pub fn attachment_meta_path(account: &str, id: &str) -> Result<PathBuf, String> {
+    crate::attachments::parse_attachment_id(id)?;
     Ok(attachments_dir(account)?.join(format!("{id}.json")))
 }
 
 /// Cached attachment copy (`attachments/<id>.bin`).
+/// Rejects ids that are not in the fixed `tg_<number>_<number>_<number>` form.
 pub fn attachment_cache_path(account: &str, id: &str) -> Result<PathBuf, String> {
+    crate::attachments::parse_attachment_id(id)?;
     Ok(attachments_dir(account)?.join(format!("{id}.bin")))
 }
 
@@ -101,6 +106,46 @@ pub fn mark_history_import_completed(account: &str) -> Result<(), String> {
 /// Temporary directory for an interactive login session.
 pub fn login_dir() -> Result<PathBuf, String> {
     Ok(root()?.join("login"))
+}
+
+/// Removes leftover login session files that are older than one day, e.g.
+/// after a crashed or cancelled login. Fresh files of a running login stay.
+pub fn cleanup_stale_login_sessions() {
+    let Ok(dir) = login_dir() else {
+        return;
+    };
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    for entry in entries.filter_map(Result::ok) {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let is_session = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(|name| {
+                name.ends_with(".sqlite")
+                    || name.ends_with(".sqlite-wal")
+                    || name.ends_with(".sqlite-shm")
+            })
+            .unwrap_or(false);
+        if !is_session {
+            continue;
+        }
+        let stale = entry
+            .metadata()
+            .ok()
+            .and_then(|metadata| metadata.modified().ok())
+            .and_then(|modified| now.duration_since(modified).ok())
+            .map(|age| age.as_secs() >= 24 * 60 * 60)
+            .unwrap_or(false);
+        if stale {
+            let _ = fs::remove_file(&path);
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -316,9 +361,10 @@ pub fn validate_api_hash(raw: &str) -> Result<String, String> {
     Ok(text.to_ascii_lowercase())
 }
 
-/// Loads the credentials from the environment, the compile-time defaults or
-/// `api.json`. Missing credentials are not an error here: the login UI asks
-/// the user for them.
+/// Loads the credentials from the environment or `api.json`. They are never
+/// embedded at build time, so the API hash does not end up inside the binary.
+/// Missing credentials are not an error here: the login UI asks the user for
+/// them.
 pub fn load_api_credentials() -> Result<Option<ApiCredentials>, String> {
     if let (Some(id), Some(hash)) = (
         non_empty_env("CORVUS_GRAM_API_ID").or_else(|| non_empty_env("CORVUS_TELEGRAM_API_ID")),
@@ -330,17 +376,6 @@ pub fn load_api_credentials() -> Result<Option<ApiCredentials>, String> {
             api_id: id,
             api_hash: hash,
         }));
-    }
-    if let (Some(id), Some(hash)) = (
-        option_env!("CORVUS_GRAM_API_ID").or(option_env!("CORVUS_TELEGRAM_API_ID")),
-        option_env!("CORVUS_GRAM_API_HASH").or(option_env!("CORVUS_TELEGRAM_API_HASH")),
-    ) {
-        if let (Ok(id), Ok(hash)) = (validate_api_id(id), validate_api_hash(hash)) {
-            return Ok(Some(ApiCredentials {
-                api_id: id,
-                api_hash: hash,
-            }));
-        }
     }
     let path = api_config_path()?;
     let Ok(text) = fs::read_to_string(&path) else {
@@ -393,6 +428,27 @@ mod tests {
         assert!(validate_api_id("0").is_err());
         assert!(validate_api_id("-5").is_err());
         assert!(validate_api_id("abc").is_err());
+    }
+
+    #[test]
+    fn attachment_paths_reject_traversal_ids() {
+        for bad in [
+            "../../etc/passwd",
+            "../other/config",
+            "/etc/passwd",
+            "tg_1_2_3/../../x",
+            "tg_1_2_3\n",
+            "",
+        ] {
+            assert!(
+                attachment_cache_path("tg:1", bad).is_err(),
+                "{bad:?} must be rejected"
+            );
+            assert!(
+                attachment_meta_path("tg:1", bad).is_err(),
+                "{bad:?} must be rejected"
+            );
+        }
     }
 
     #[test]
