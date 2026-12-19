@@ -15,7 +15,7 @@ pub fn direct_key(user_id: i64) -> String {
 
 /// Milliseconds since the Unix epoch.
 pub fn now_ms() -> i64 {
-    chrono::Utc::now().timestamp_millis()
+    jiff::Timestamp::now().as_millisecond()
 }
 
 /// Corvus keys messages by millisecond timestamps, but Telegram stores only

@@ -13,7 +13,7 @@ use grammers_client::tl;
 use grammers_client::{Client, SenderPool, SignInError};
 use grammers_session::storages::SqliteSession;
 use serde_json::{json, Value};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -25,11 +25,23 @@ struct ClientState {
     session_file: PathBuf,
 }
 
+fn remove_session_file(file: &Path) {
+    let _ = std::fs::remove_file(file);
+    let _ = std::fs::remove_file(format!("{}-wal", file.display()));
+    let _ = std::fs::remove_file(format!("{}-shm", file.display()));
+}
+
 impl ClientState {
     fn shutdown(self) {
         self.client.disconnect();
         drop(self.client);
         drop(self.session);
+    }
+
+    fn shutdown_and_cleanup(self) {
+        let file = self.session_file.clone();
+        self.shutdown();
+        remove_session_file(&file);
     }
 }
 
@@ -82,7 +94,7 @@ impl Login {
         let session_file = dir.join(format!(
             "{}-{}.sqlite",
             std::process::id(),
-            chrono::Utc::now().timestamp_millis()
+            jiff::Timestamp::now().as_millisecond()
         ));
         let session = Arc::new(
             SqliteSession::open(&session_file)
@@ -100,7 +112,7 @@ impl Login {
             Ok(_) => {}
             Err(error) => {
                 client.disconnect();
-                let _ = std::fs::remove_file(&session_file);
+                remove_session_file(&session_file);
                 return Err(format!("cannot connect to Telegram: {error}"));
             }
         }
@@ -177,7 +189,7 @@ async fn start_qr_task(login: &mut Login) -> Result<(), String> {
                     let uri = format!("tg://login?token={encoded}");
                     if uri != last_uri {
                         last_uri = uri.clone();
-                        let now = chrono::Utc::now().timestamp();
+                        let now = jiff::Timestamp::now().as_second();
                         let expires_in = (i64::from(token.expires) - now).max(0);
                         let _ = qr_tx.send(QrMessage::Event(json!({
                             "event": "qr",
@@ -217,7 +229,7 @@ async fn start_qr_task(login: &mut Login) -> Result<(), String> {
                             let uri = format!("tg://login?token={encoded}");
                             if uri != last_uri {
                                 last_uri = uri.clone();
-                                let now = chrono::Utc::now().timestamp();
+                                let now = jiff::Timestamp::now().as_second();
                                 let expires_in = (i64::from(token.expires) - now).max(0);
                                 let _ = qr_tx.send(QrMessage::Event(json!({
                                     "event": "qr",
@@ -315,13 +327,22 @@ async fn finish_authorized(
     let account = format!("tg:{user_id}");
     let temp = login.client.take().map(|state| {
         let file = state.session_file.clone();
+        let session = Arc::clone(&state.session);
         state.shutdown();
-        file
+        (file, session)
     });
     accounts::create_account_dir(&account)?;
-    // Give the pool task a moment to close the SQLite connection before the
-    // database and its WAL are copied into the account directory.
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    // Wait until the connection pool task has dropped its session handle, so
+    // SQLite has closed the database before its files are copied.
+    if let Some((_, session)) = temp.as_ref() {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while Arc::strong_count(session) > 1 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        if Arc::strong_count(session) > 1 {
+            return Err("the login session did not close in time".into());
+        }
+    }
 
     let destination = accounts::session_path(&account)?;
     let destination_wal = PathBuf::from(format!("{}-wal", destination.display()));
@@ -329,14 +350,18 @@ async fn finish_authorized(
     let _ = std::fs::remove_file(&destination_wal);
     let _ = std::fs::remove_file(&destination_shm);
 
-    if let Some(temp_file) = temp.as_ref() {
+    if let Some((temp_file, _)) = temp.as_ref() {
         let temp_wal = PathBuf::from(format!("{}-wal", temp_file.display()));
-        let temp_shm = PathBuf::from(format!("{}-shm", temp_file.display()));
-        std::fs::copy(temp_file, &destination)
-            .map_err(|e| format!("cannot store the Telegram session: {e}"))?;
+        if let Err(error) = std::fs::copy(temp_file, &destination) {
+            remove_session_file(temp_file);
+            return Err(format!("cannot store the Telegram session: {error}"));
+        }
         if temp_wal.exists() {
-            std::fs::copy(&temp_wal, &destination_wal)
-                .map_err(|e| format!("cannot store the Telegram session log: {e}"))?;
+            if let Err(error) = std::fs::copy(&temp_wal, &destination_wal) {
+                remove_session_file(temp_file);
+                let _ = std::fs::remove_file(&destination);
+                return Err(format!("cannot store the Telegram session log: {error}"));
+            }
         }
         #[cfg(unix)]
         {
@@ -349,9 +374,7 @@ async fn finish_authorized(
                 );
             }
         }
-        let _ = std::fs::remove_file(temp_file);
-        let _ = std::fs::remove_file(temp_wal);
-        let _ = std::fs::remove_file(temp_shm);
+        remove_session_file(temp_file);
     } else {
         return Err("the login session disappeared before it could be saved".into());
     }
@@ -367,6 +390,7 @@ async fn finish_authorized(
 }
 
 pub async fn run() -> Result<(), String> {
+    accounts::cleanup_stale_login_sessions();
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Value>();
     tokio::spawn(async move {
         let mut stdout = tokio::io::stdout();
@@ -445,7 +469,7 @@ pub async fn run() -> Result<(), String> {
                     _ => {
                         login.abort_qr();
                         if let Some(state) = login.client.take() {
-                            state.shutdown();
+                            state.shutdown_and_cleanup();
                         }
                         return Ok(());
                     }
@@ -459,7 +483,7 @@ pub async fn run() -> Result<(), String> {
                     "cancel" => {
                         login.abort_qr();
                         if let Some(state) = login.client.take() {
-                            state.shutdown();
+                            state.shutdown_and_cleanup();
                         }
                         return Ok(());
                     }
@@ -500,11 +524,7 @@ pub async fn run() -> Result<(), String> {
                         if changed && login.client.is_some() {
                             login.abort_qr();
                             if let Some(state) = login.client.take() {
-                                let file = state.session_file.clone();
-                                state.shutdown();
-                                let _ = std::fs::remove_file(&file);
-                                let _ = std::fs::remove_file(format!("{}-wal", file.display()));
-                                let _ = std::fs::remove_file(format!("{}-shm", file.display()));
+                                state.shutdown_and_cleanup();
                             }
                         }
                         login.pending_phone = None;
@@ -712,7 +732,7 @@ pub async fn run() -> Result<(), String> {
                 None => {
                     login.abort_qr();
                     if let Some(state) = login.client.take() {
-                        state.shutdown();
+                        state.shutdown_and_cleanup();
                     }
                     return Ok(());
                 }

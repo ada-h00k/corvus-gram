@@ -105,8 +105,8 @@ fn help() {
          \n\
          The application credentials (API ID and API hash from\n\
          https://my.telegram.org) come from CORVUS_GRAM_API_ID and\n\
-         CORVUS_GRAM_API_HASH, from the build environment, or from api.json in\n\
-         the data directory, and can also be entered in the Corvus login dialog.\n\
+         CORVUS_GRAM_API_HASH, or from api.json in the data directory, and can\n\
+         also be entered in the Corvus login dialog.\n\
          \n\
          The account directory lives in $XDG_DATA_HOME/corvus-gram (falling back\n\
          to $HOME/.local/share/corvus-gram; the old corvus-telegram directory is\n\
