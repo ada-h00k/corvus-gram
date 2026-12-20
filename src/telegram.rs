@@ -11,7 +11,7 @@ use crate::envelope;
 use crate::protocol;
 use base64::Engine;
 use grammers_client::client::MessageIter;
-use grammers_client::message::InputMessage;
+use grammers_client::message::{InputMessage, InputReactions};
 use grammers_client::peer::Peer;
 use grammers_client::sender::UpdatesConfiguration;
 use grammers_client::session::types::{PeerId, PeerInfo, PeerKind, PeerRef};
@@ -21,7 +21,7 @@ use grammers_client::update::Update;
 use grammers_client::{Client, SenderPool};
 use grammers_session::storages::SqliteSession;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, Mutex};
@@ -38,6 +38,15 @@ struct Daemon {
     user_id: i64,
     out: mpsc::UnboundedSender<Value>,
     history_import: Mutex<Option<HistoryImportState>>,
+    /// Last revision timestamp sent for an edited message, so two edits in the
+    /// same Telegram second still get increasing revisions.
+    edit_revisions: Mutex<HashMap<(i64, i32), i64>>,
+    /// Text and base timestamp of the last edit sent over JSON-RPC; the echoed
+    /// update for that edit is skipped instead of applied a second time.
+    last_self_edits: Mutex<HashMap<(i64, i32), (String, i64)>>,
+    /// Known reaction state per message (`reactor -> emoji`), to derive the
+    /// additions and removals from Telegram's full-state reaction updates.
+    reaction_state: Mutex<HashMap<(i64, i32), BTreeMap<String, String>>>,
 }
 
 struct ImportChat {
@@ -190,6 +199,9 @@ pub async fn serve(account: &str) -> Result<(), String> {
         user_id: config.user_id,
         out: out_tx.clone(),
         history_import: Mutex::new(None),
+        edit_revisions: Mutex::new(HashMap::new()),
+        last_self_edits: Mutex::new(HashMap::new()),
+        reaction_state: Mutex::new(HashMap::new()),
     };
 
     loop {
@@ -210,7 +222,7 @@ pub async fn serve(account: &str) -> Result<(), String> {
                 }
             },
             update = update_stream.next() => match update {
-                Ok(update) => handle_update(&daemon, update),
+                Ok(update) => handle_update(&client, &session, &daemon, update).await,
                 Err(error) => {
                     eprintln!("corvus-gram: connection lost: {error}");
                     return Err(format!("the Telegram connection was lost: {error}"));
@@ -220,7 +232,12 @@ pub async fn serve(account: &str) -> Result<(), String> {
     }
 }
 
-fn handle_update(daemon: &Daemon, update: Update) {
+async fn handle_update(
+    client: &Client,
+    session: &Arc<SqliteSession>,
+    daemon: &Daemon,
+    update: Update,
+) {
     match update {
         Update::NewMessage(message) => {
             if message.outgoing() {
@@ -230,9 +247,291 @@ fn handle_update(daemon: &Daemon, update: Update) {
                 daemon.notify_receive(incoming);
             }
         }
-        Update::MessageEdited(_) => {}
-        Update::MessageDeleted(_) => {}
+        Update::MessageEdited(message) => {
+            handle_message_edited(daemon, message.into_inner()).await;
+        }
+        Update::Raw(raw) => {
+            if let tl::enums::Update::MessageReactions(reactions) = raw.raw {
+                let tl::enums::MessageReactions::Reactions(full) = reactions.reactions;
+                let peer_id = PeerId::from(reactions.peer);
+                refresh_reactions(
+                    client,
+                    session,
+                    daemon,
+                    peer_id,
+                    reactions.msg_id,
+                    &full.results,
+                )
+                .await;
+            }
+        }
         _ => {}
+    }
+}
+
+fn edit_date_ms(message: &grammers_client::message::Message) -> Option<i64> {
+    message.edit_date().map(|date| date.as_millisecond())
+}
+
+/// The edit date carried by the result of `messages.editMessage`.
+fn edited_date_ms_from_updates(updates: &tl::enums::Updates) -> Option<i64> {
+    let list = match updates {
+        tl::enums::Updates::Updates(raw) => &raw.updates,
+        tl::enums::Updates::Combined(raw) => &raw.updates,
+        _ => return None,
+    };
+    for update in list {
+        let message = match update {
+            tl::enums::Update::EditMessage(raw) => &raw.message,
+            tl::enums::Update::EditChannelMessage(raw) => &raw.message,
+            _ => continue,
+        };
+        if let tl::enums::Message::Message(raw) = message {
+            if let Some(date) = raw.edit_date {
+                return Some(i64::from(date) * 1000);
+            }
+        }
+    }
+    None
+}
+
+async fn next_edit_timestamp(daemon: &Daemon, dialog_id: i64, msg_id: i32, base: i64) -> i64 {
+    let key = (dialog_id, msg_id);
+    let mut revisions = daemon.edit_revisions.lock().await;
+    let next = base.max(revisions.get(&key).map_or(0, |last| last.saturating_add(1)));
+    revisions.insert(key, next);
+    next
+}
+
+async fn handle_message_edited(daemon: &Daemon, message: grammers_client::message::Message) {
+    let original_ts = envelope::message_timestamp(&message);
+    let msg_id = message.id();
+    let dialog_id = message.peer_id().bot_api_dialog_id().unwrap_or_default();
+    let base = envelope::edit_timestamp(original_ts, edit_date_ms(&message), msg_id);
+    let text = message.text().to_string();
+    if message.outgoing() {
+        // Our own JSON-RPC edit was already applied from the RPC answer.
+        let key = (dialog_id, msg_id);
+        let echoed = daemon
+            .last_self_edits
+            .lock()
+            .await
+            .get(&key)
+            .is_some_and(|(sent_text, sent_base)| *sent_text == text && *sent_base == base);
+        if echoed {
+            return;
+        }
+    }
+    let edit_ts = next_edit_timestamp(daemon, dialog_id, msg_id, base).await;
+    if let Some(value) = envelope::edit_from_message(&message, original_ts, edit_ts, daemon.user_id)
+    {
+        daemon.notify("receive", json!({"envelope": value}));
+    }
+}
+
+fn reaction_emoticon(reaction: &tl::enums::Reaction) -> Option<String> {
+    match reaction {
+        tl::enums::Reaction::Emoji(emoji) => Some(emoji.emoticon.clone()),
+        _ => None,
+    }
+}
+
+/// Telegram sends the full reaction state of a message, not a delta. Compare it
+/// with the state kept in the daemon and tell Corvus every add, change and
+/// removal as a Signal-shaped reaction envelope.
+async fn refresh_reactions(
+    client: &Client,
+    session: &Arc<SqliteSession>,
+    daemon: &Daemon,
+    peer_id: PeerId,
+    msg_id: i32,
+    results: &[tl::enums::ReactionCount],
+) {
+    let peer_ref = match peer_ref_for(client, session, peer_id).await {
+        Ok(peer_ref) => peer_ref,
+        Err(error) => {
+            eprintln!("corvus-gram: cannot resolve the chat of a reaction: {error}");
+            return;
+        }
+    };
+    let target = match client.get_messages_by_id(peer_ref, &[msg_id]).await {
+        Ok(messages) => messages.into_iter().flatten().next(),
+        Err(error) => {
+            eprintln!("corvus-gram: cannot load the message of a reaction: {error}");
+            None
+        }
+    };
+    let Some(target) = target else { return };
+    let target_ts = envelope::message_timestamp(&target);
+    let dialog_id = peer_id.bot_api_dialog_id().unwrap_or_default();
+    let is_group = !matches!(peer_id.kind(), PeerKind::User);
+    let group = if is_group {
+        Some(envelope::Group {
+            id: format!("tg:{dialog_id}"),
+            name: target
+                .peer()
+                .and_then(|peer| peer.name())
+                .unwrap_or("Group")
+                .to_string(),
+        })
+    } else {
+        None
+    };
+    let sender_id = target
+        .sender_id()
+        .and_then(|id| id.bare_id())
+        .or_else(|| peer_id.bare_id())
+        .unwrap_or(0);
+    let target_author = envelope::direct_key(sender_id);
+    let own_key = envelope::direct_key(daemon.user_id);
+    let destination = envelope::direct_key(peer_id.bare_id().unwrap_or(dialog_id));
+
+    let mut desired: BTreeMap<String, String> = BTreeMap::new();
+    let mut names: BTreeMap<String, String> = BTreeMap::new();
+    let mut listed = false;
+    match client
+        .invoke(&tl::functions::messages::GetMessageReactionsList {
+            peer: peer_ref.into(),
+            id: msg_id,
+            reaction: None,
+            offset: None,
+            limit: 100,
+        })
+        .await
+    {
+        Ok(tl::enums::messages::MessageReactionsList::List(list)) => {
+            for user in &list.users {
+                if let tl::enums::User::User(user) = user {
+                    names.insert(envelope::direct_key(user.id), name_from_raw_user(user));
+                }
+            }
+            for entry in list.reactions {
+                let tl::enums::MessagePeerReaction::Reaction(item) = entry;
+                let Some(emoticon) = reaction_emoticon(&item.reaction) else {
+                    continue;
+                };
+                let reactor_id = PeerId::from(item.peer_id).bare_id().unwrap_or_default();
+                let reactor = if item.my || reactor_id == daemon.user_id {
+                    own_key.clone()
+                } else {
+                    envelope::direct_key(reactor_id)
+                };
+                desired.insert(reactor, emoticon);
+                listed = true;
+            }
+        }
+        Err(error) => eprintln!("corvus-gram: cannot load the reactions of a message: {error}"),
+    }
+    // When Telegram hides the reactor list, keep at least our own reaction and
+    // the counts of the others (as stand-in reactors) so the totals are right.
+    let mut own_emoji: Option<String> = None;
+    for count in results {
+        let tl::enums::ReactionCount::Count(count) = count;
+        if count.chosen_order.is_some() {
+            if let Some(emoticon) = reaction_emoticon(&count.reaction) {
+                own_emoji = Some(emoticon);
+            }
+        }
+    }
+    if let Some(emoticon) = own_emoji {
+        desired.entry(own_key.clone()).or_insert(emoticon);
+    }
+    if !listed && !results.is_empty() {
+        let mut index = 0usize;
+        for count in results {
+            let tl::enums::ReactionCount::Count(count) = count;
+            let Some(emoticon) = reaction_emoticon(&count.reaction) else {
+                continue;
+            };
+            let mut remaining = count.count.max(0) as usize;
+            if count.chosen_order.is_some() {
+                remaining = remaining.saturating_sub(1);
+            }
+            for _ in 0..remaining {
+                desired.insert(format!("tg:reactions:{msg_id}:{index}"), emoticon.clone());
+                index += 1;
+            }
+        }
+    }
+
+    let key = (dialog_id, msg_id);
+    let previous = {
+        let mut states = daemon.reaction_state.lock().await;
+        let previous = states.get(&key).cloned().unwrap_or_default();
+        states.insert(key, desired.clone());
+        previous
+    };
+    let now = envelope::now_ms();
+    let mut events: Vec<(String, bool, String, bool)> = Vec::new();
+    for (reactor, emoji) in &desired {
+        if previous.get(reactor) != Some(emoji) {
+            events.push((reactor.clone(), reactor == &own_key, emoji.clone(), false));
+        }
+    }
+    for (reactor, emoji) in &previous {
+        if !desired.contains_key(reactor) {
+            events.push((reactor.clone(), reactor == &own_key, emoji.clone(), true));
+        }
+    }
+    for (reactor, own, emoji, remove) in events {
+        let name = if own {
+            ""
+        } else {
+            names.get(&reactor).map(String::as_str).unwrap_or("")
+        };
+        let value = envelope::reaction_envelope(
+            &reactor,
+            name,
+            own,
+            &emoji,
+            remove,
+            target_ts,
+            &target_author,
+            group.as_ref(),
+            &destination,
+            &own_key,
+            now,
+        );
+        daemon.notify("receive", json!({"envelope": value}));
+    }
+}
+
+/// Finds the message whose Corvus timestamp is `target_ts` in a chat's history.
+async fn find_message_by_timestamp(
+    client: &Client,
+    peer_ref: PeerRef,
+    target_ts: i64,
+) -> Result<Option<grammers_client::message::Message>, String> {
+    if target_ts <= 0 {
+        return Ok(None);
+    }
+    let target_sec = target_ts.div_euclid(1000);
+    // `offset_date` starts a little after the target second so messages sent in
+    // that second are still part of the page; walk back until the date passes it.
+    let offset = i32::try_from(target_sec + 2).unwrap_or(i32::MAX);
+    let mut messages = client.iter_messages(peer_ref).offset_date(offset);
+    loop {
+        let Some(message) = messages
+            .next()
+            .await
+            .map_err(|e| format!("cannot read the chat history: {e}"))?
+        else {
+            return Ok(None);
+        };
+        if message.date().as_second() < target_sec {
+            return Ok(None);
+        }
+        if envelope::message_timestamp(&message) == target_ts {
+            return Ok(Some(message));
+        }
+    }
+}
+
+fn numeric_param(params: &Value, key: &str) -> Option<i64> {
+    match params.get(key) {
+        Some(Value::Number(number)) => number.as_i64(),
+        Some(Value::String(text)) => text.trim().parse::<i64>().ok(),
+        _ => None,
     }
 }
 
@@ -248,9 +547,9 @@ fn param<'a>(params: &'a Value, keys: &[&str]) -> Option<&'a str> {
     None
 }
 
-fn recipient_param(params: &Value) -> Option<&str> {
-    for key in ["recipient", "recipients"] {
-        match params.get(key) {
+fn string_param<'a>(params: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    for key in keys {
+        match params.get(*key) {
             Some(Value::String(value)) if !value.trim().is_empty() => return Some(value.trim()),
             Some(Value::Array(items)) => {
                 if let Some(value) = items
@@ -282,10 +581,10 @@ fn parse_peer_key(raw: &str) -> Result<PeerId, String> {
 }
 
 fn target_peer_id(params: &Value) -> Result<PeerId, String> {
-    if let Some(group) = param(params, &["groupId"]) {
+    if let Some(group) = string_param(params, &["groupId", "groupIds"]) {
         return parse_peer_key(group);
     }
-    let raw = recipient_param(params).ok_or("no recipient given")?;
+    let raw = string_param(params, &["recipient", "recipients"]).ok_or("no recipient given")?;
     parse_peer_key(raw)
 }
 
@@ -369,6 +668,7 @@ async fn send_file(
 async fn handle_send(
     client: &Client,
     session: &Arc<SqliteSession>,
+    daemon: &Daemon,
     params: &Value,
 ) -> Result<Value, String> {
     let message = params
@@ -399,6 +699,50 @@ async fn handle_send(
     let peer_id = target_peer_id(params)?;
     let peer_ref = peer_ref_for(client, session, peer_id).await?;
 
+    // An edit targets the original message, which Corvus identifies by its
+    // timestamp (`editTimestamp`). Telegram has no separate edit timestamp in
+    // the envelope, so the message id is looked up in the chat history.
+    if let Some(target_ts) = numeric_param(params, "editTimestamp") {
+        if !files.is_empty() {
+            return Err("attachments cannot be edited".into());
+        }
+        let target = find_message_by_timestamp(client, peer_ref, target_ts)
+            .await?
+            .ok_or_else(|| "the message to edit was not found".to_string())?;
+        if !target.outgoing() {
+            return Err("only your own messages can be edited".into());
+        }
+        let msg_id = target.id();
+        let original_ts = envelope::message_timestamp(&target);
+        let dialog_id = peer_id.bot_api_dialog_id().unwrap_or_default();
+        let updates = client
+            .invoke(&tl::functions::messages::EditMessage {
+                no_webpage: false,
+                invert_media: false,
+                peer: peer_ref.into(),
+                id: msg_id,
+                message: Some(message.clone()),
+                media: None,
+                reply_markup: None,
+                entities: None,
+                schedule_date: None,
+                schedule_repeat_period: None,
+                quick_reply_shortcut_id: None,
+                rich_message: None,
+            })
+            .await
+            .map_err(|e| format!("cannot edit the message: {e}"))?;
+        let base =
+            envelope::edit_timestamp(original_ts, edited_date_ms_from_updates(&updates), msg_id);
+        let revision = next_edit_timestamp(daemon, dialog_id, msg_id, base).await;
+        daemon
+            .last_self_edits
+            .lock()
+            .await
+            .insert((dialog_id, msg_id), (message, base));
+        return Ok(json!({"timestamp": revision}));
+    }
+
     let mut first_timestamp: Option<i64> = None;
     if files.is_empty() {
         let sent = send_text(client, peer_ref, &message).await?;
@@ -415,6 +759,58 @@ async fn handle_send(
     Ok(json!({
         "timestamp": first_timestamp.unwrap_or_else(envelope::now_ms),
     }))
+}
+
+async fn handle_remote_delete(
+    client: &Client,
+    session: &Arc<SqliteSession>,
+    params: &Value,
+) -> Result<Value, String> {
+    let peer_id = target_peer_id(params)?;
+    let peer_ref = peer_ref_for(client, session, peer_id).await?;
+    let target_ts = numeric_param(params, "targetTimestamp")
+        .ok_or_else(|| "no target message given".to_string())?;
+    let target = find_message_by_timestamp(client, peer_ref, target_ts)
+        .await?
+        .ok_or_else(|| "the message to delete was not found".to_string())?;
+    client
+        .delete_messages(peer_ref, &[target.id()])
+        .await
+        .map_err(|e| format!("cannot delete the message: {e}"))?;
+    Ok(json!({}))
+}
+
+async fn handle_send_reaction(
+    client: &Client,
+    session: &Arc<SqliteSession>,
+    params: &Value,
+) -> Result<Value, String> {
+    let peer_id = target_peer_id(params)?;
+    let peer_ref = peer_ref_for(client, session, peer_id).await?;
+    let target_ts = numeric_param(params, "targetTimestamp")
+        .ok_or_else(|| "no target message given".to_string())?;
+    let target = find_message_by_timestamp(client, peer_ref, target_ts)
+        .await?
+        .ok_or_else(|| "the message for this reaction was not found".to_string())?;
+    let remove = params
+        .get("remove")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let emoji = params
+        .get("emoji")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let reactions = if remove || emoji.is_empty() {
+        InputReactions::remove()
+    } else {
+        InputReactions::emoticon(emoji)
+    };
+    client
+        .send_reactions(peer_ref, target.id(), reactions)
+        .await
+        .map_err(|e| format!("cannot send the reaction: {e}"))?;
+    Ok(json!({}))
 }
 
 async fn handle_get_attachment(
@@ -1555,7 +1951,9 @@ async fn handle_rpc(
 ) -> Result<Value, String> {
     let params = &request.params;
     match request.method.as_str() {
-        "send" => handle_send(client, session, params).await,
+        "send" => handle_send(client, session, daemon, params).await,
+        "remoteDelete" => handle_remote_delete(client, session, params).await,
+        "sendReaction" => handle_send_reaction(client, session, params).await,
         "getAttachment" | "downloadAttachment" => {
             handle_get_attachment(client, session, daemon, params).await
         }
@@ -1585,5 +1983,18 @@ async fn handle_rpc(
         other => Err(format!(
             "method {other:?} is not supported in Telegram chats"
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn target_peer_id_accepts_group_and_recipient_lists() {
+        let direct = target_peer_id(&json!({"recipients": ["tg:42"]})).expect("a direct peer");
+        assert_eq!(direct.bot_api_dialog_id(), Some(42));
+        let group = target_peer_id(&json!({"groupIds": ["g:tg:-100123"]})).expect("a group peer");
+        assert_eq!(group.bot_api_dialog_id(), Some(-100123));
     }
 }

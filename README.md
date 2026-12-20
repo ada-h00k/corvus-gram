@@ -9,6 +9,7 @@ starts and talks to over JSON-RPC, like `corvus-cli`, `corvus-matrix`,
 - Sign in with a QR code or a phone number, including the two-factor password.
 - Direct chats, groups and channels, contacts, sending and receiving text and
   attachments, profile name and avatar.
+- Editing and deleting messages and sending reactions, including changes made on other devices.
 - Telegram cloud chats are **not end-to-end encrypted**. Secret Chats are not
   supported.
 
@@ -82,8 +83,9 @@ shown with `qrencode` by Corvus, or copied into another client as text.
 `jsonRpc` accepts the same request framing as the other Corvus backends on
 stdin and writes responses and notifications on stdout. Supported methods:
 
-- Messages and attachments: `send`, `getAttachment` / `downloadAttachment`,
-  `deleteAttachment`, `sendTyping`.
+- Messages and attachments: `send` (with `editTimestamp` for an edit),
+  `remoteDelete` (delete a message for everyone), `sendReaction`,
+  `getAttachment` / `downloadAttachment`, `deleteAttachment`, `sendTyping`.
 - History: `getHistory` returns the newest messages of a direct chat or group.
   `historyImportStatus`, `fetchHistoryImport` and `completeHistoryImport` page
   through every dialog once after the account is added. The completion marker is
@@ -95,8 +97,13 @@ stdin and writes responses and notifications on stdout. Supported methods:
   `listIdentities`.
 - `logout -a <account>` removes the local account directory.
 
-Notifications: `receive` with a Signal-shaped envelope, `roomsChanged`,
-`contactsChanged` and `attachmentDownloaded`.
+Notifications: `receive` with a Signal-shaped envelope (including edits and
+reaction changes), `roomsChanged`, `contactsChanged` and
+`attachmentDownloaded`.
+
+`describe` lists the capabilities `text`, `attachments`, `groups`, `rooms`,
+`profiles`, `edits`, `deletes` and `reactions` (edits, deletes for everyone
+and reactions since 1.1.0).
 
 ## Security notes
 

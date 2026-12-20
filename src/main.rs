@@ -130,7 +130,10 @@ fn describe() -> serde_json::Value {
             "attachments",
             "groups",
             "rooms",
-            "profiles"
+            "profiles",
+            "edits",
+            "deletes",
+            "reactions"
         ]
     })
 }
@@ -198,7 +201,16 @@ mod tests {
         assert_eq!(described["name"], json!("Telegram"));
         assert_eq!(described["program"], json!("corvus-gram"));
         let capabilities = described["capabilities"].as_array().expect("a list");
-        for expected in ["text", "attachments", "groups", "rooms", "profiles"] {
+        for expected in [
+            "text",
+            "attachments",
+            "groups",
+            "rooms",
+            "profiles",
+            "edits",
+            "deletes",
+            "reactions",
+        ] {
             assert!(
                 capabilities.iter().any(|capability| capability == expected),
                 "missing capability {expected}"
