@@ -19,9 +19,17 @@ backend for Corvus.
 - Account directory names are hashes; do not put user ids or phone numbers in
   file or directory names.
 - Never log API hashes, phone numbers, login codes, passwords or session
-  contents. API credentials live in `api.json` (`0600`) or the
+  contents. API credentials live in `api.json` or the
   `CORVUS_GRAM_API_*` environment variables (the older `CORVUS_TELEGRAM_API_*`
   names still work).
+- Corvus passes its keychain/passphrase secret in `CORVUS_CLI_SECRET` (and the
+  replaced secret in `CORVUS_CLI_SECRET_PREVIOUS`). When it is set, the API
+  file, account configurations, attachments and the Telegram session are sealed
+  with the keyring scheme in `src/secrets.rs`, like `corvus-cli`; do not add
+  plaintext copies of data at rest or a second scheme. Without a secret (manual
+  terminal start) files stay plaintext with `0600`; encrypted data without a
+  secret is a hard error. The session database is decrypted to its working copy
+  only while the daemon runs and sealed again on a clean stop.
 - Keep protocol-independent rules and message conversion pure where possible
   and unit tested (`src/envelope.rs`, `src/accounts.rs`, `src/attachments.rs`).
 
@@ -33,9 +41,10 @@ backend for Corvus.
 | `src/accounts.rs` | Data dirs, hashed account dirs, API credentials, permissions |
 | `src/protocol.rs` | JSON-RPC line framing and error shape Corvus reads |
 | `src/login.rs` | Interactive QR and phone/2FA login state machine |
-| `src/envelope.rs` | Telegram messages to the `receive` envelope Corvus parses |
+| `src/envelope.rs` | Telegram messages, edits and reactions to the `receive` envelope Corvus parses |
+| `src/secrets.rs` | Login data and API credentials encrypted at rest with `CORVUS_CLI_SECRET` (same keyring scheme as `corvus-cli`) |
 | `src/attachments.rs` | Media extraction, ids, metadata and cached downloads |
-| `src/telegram.rs` | Connection, update loop, RPC methods, groups, profile |
+| `src/telegram.rs` | Connection, update loop, RPC methods, reactions and edits, groups, profile |
 
 ## Checks
 

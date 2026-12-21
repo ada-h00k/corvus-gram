@@ -5,6 +5,7 @@
 //! session is `session.sqlite` in that directory. The application credentials
 //! from <https://my.telegram.org> live once per installation in `api.json`.
 
+use crate::secrets::{self, Crypto, Purpose};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -103,6 +104,27 @@ pub fn mark_history_import_completed(account: &str) -> Result<(), String> {
         .map_err(|e| format!("cannot write the history import state: {e}"))
 }
 
+/// Creates the data directory with owner-only permissions, so the keyring and
+/// the accounts stay private. An existing directory made by an older version
+/// may still be readable by others; tighten it here as well.
+pub(crate) fn ensure_root() -> Result<PathBuf, String> {
+    let root = root()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&root)
+            .map_err(|e| format!("cannot create the data directory: {e}"))?;
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("cannot protect the data directory: {e}"))?;
+    }
+    #[cfg(not(unix))]
+    fs::create_dir_all(&root).map_err(|e| format!("cannot create the data directory: {e}"))?;
+    Ok(root)
+}
+
 /// Temporary directory for an interactive login session.
 pub fn login_dir() -> Result<PathBuf, String> {
     Ok(root()?.join("login"))
@@ -151,18 +173,21 @@ pub fn cleanup_stale_login_sessions() {
 #[cfg(unix)]
 pub fn create_login_dir() -> Result<PathBuf, String> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    ensure_root()?;
     let dir = login_dir()?;
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
         .create(&dir)
         .map_err(|e| format!("cannot create the login directory: {e}"))?;
-    let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
+        .map_err(|e| format!("cannot protect the login directory: {e}"))?;
     Ok(dir)
 }
 
 #[cfg(not(unix))]
 pub fn create_login_dir() -> Result<PathBuf, String> {
+    ensure_root()?;
     let dir = login_dir()?;
     fs::create_dir_all(&dir).map_err(|e| format!("cannot create the login directory: {e}"))?;
     Ok(dir)
@@ -171,6 +196,7 @@ pub fn create_login_dir() -> Result<PathBuf, String> {
 #[cfg(unix)]
 pub fn create_account_dir(account: &str) -> Result<(), String> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    ensure_root()?;
     let dir = account_dir(account)?;
     fs::DirBuilder::new()
         .recursive(true)
@@ -183,6 +209,7 @@ pub fn create_account_dir(account: &str) -> Result<(), String> {
 
 #[cfg(not(unix))]
 pub fn create_account_dir(account: &str) -> Result<(), String> {
+    ensure_root()?;
     let dir = account_dir(account)?;
     fs::create_dir_all(&dir).map_err(|e| format!("cannot create the account directory: {e}"))
 }
@@ -212,15 +239,23 @@ pub fn create_attachments_dir(account: &str) -> Result<PathBuf, String> {
 
 /// Atomic write, owner-only on Unix. The config holds the session location and
 /// API credentials, so other local users must not be able to read it.
-pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     write_atomic(path, bytes)
+}
+
+/// The temporary file next to `path`: the full file name with `.tmp`
+/// appended, so `session.sqlite` and `session.sqlite-wal` never share one.
+fn temp_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(".tmp");
+    PathBuf::from(name)
 }
 
 #[cfg(unix)]
 fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    let tmp = path.with_extension("tmp");
+    use std::os::unix::fs::OpenOptionsExt;
+    let tmp = temp_path(path);
     match fs::remove_file(&tmp) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -234,15 +269,13 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     file.write_all(bytes)?;
     file.sync_all()?;
     drop(file);
-    fs::rename(&tmp, path)?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-    Ok(())
+    fs::rename(&tmp, path)
 }
 
 #[cfg(not(unix))]
 fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
-    let tmp = path.with_extension("tmp");
+    let tmp = temp_path(path);
     match fs::remove_file(&tmp) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -255,8 +288,7 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     file.write_all(bytes)?;
     file.sync_all()?;
     drop(file);
-    fs::rename(&tmp, path)?;
-    Ok(())
+    fs::rename(&tmp, path)
 }
 
 /// What one local account remembers outside the Telegram session database.
@@ -271,24 +303,39 @@ pub struct AccountConfig {
 }
 
 pub fn load_config(account: &str) -> Result<AccountConfig, String> {
+    let crypto = secrets::crypto()?;
     let path = account_dir(account)?.join("config.json");
-    let text = fs::read_to_string(&path)
-        .map_err(|e| format!("cannot read the account configuration {account:?}: {e}"))?;
-    serde_json::from_str(&text)
+    let bytes = secrets::read_file(&path, Purpose::Config, &directory_name(account), crypto)
+        .map_err(|e| format!("cannot read the account configuration {account:?}: {e}"))?
+        .ok_or_else(|| {
+            format!("cannot read the account configuration {account:?}: no such file")
+        })?;
+    serde_json::from_slice(&bytes)
         .map_err(|e| format!("cannot parse the account configuration {account:?}: {e}"))
 }
 
 pub fn save_config(config: &AccountConfig) -> Result<(), String> {
     create_account_dir(&config.account)?;
+    let crypto = secrets::crypto()?;
     let path = account_dir(&config.account)?.join("config.json");
     let bytes =
         serde_json::to_vec_pretty(config).map_err(|e| format!("cannot encode config: {e}"))?;
-    write_private(&path, &bytes).map_err(|e| format!("cannot write the account configuration: {e}"))
+    secrets::write_file(
+        &path,
+        Purpose::Config,
+        &directory_name(&config.account),
+        &bytes,
+        crypto,
+    )
+    .map_err(|e| format!("cannot write the account configuration: {e}"))
 }
 
-fn account_of(dir: &Path) -> Option<String> {
-    let text = fs::read_to_string(dir.join("config.json")).ok()?;
-    let config: AccountConfig = serde_json::from_str(&text).ok()?;
+fn account_of(dir: &Path, crypto: Option<&Crypto>) -> Option<String> {
+    let name = dir.file_name()?.to_str()?;
+    let bytes = secrets::read_file(&dir.join("config.json"), Purpose::Config, name, crypto)
+        .ok()
+        .flatten()?;
+    let config: AccountConfig = serde_json::from_slice(&bytes).ok()?;
     let id = config.account.strip_prefix("tg:")?;
     if id.is_empty() || !id.chars().all(|c| c.is_ascii_digit()) {
         return None;
@@ -296,22 +343,145 @@ fn account_of(dir: &Path) -> Option<String> {
     Some(config.account)
 }
 
-/// Every locally configured account id, sorted.
-pub fn list() -> Vec<String> {
-    let Ok(root) = root() else {
-        return Vec::new();
-    };
+/// Encrypts plaintext files an older version left behind in the data directory
+/// and the account directories (API credentials and account configurations).
+/// Runs once after the keyring is unlocked; cheap when there is nothing to do.
+pub(crate) fn migrate_small_files(crypto: &Crypto) -> Result<(), String> {
+    let root = root()?;
+    let api = root.join("api.json");
+    let _ = secrets::read_file(&api, Purpose::Api, "api.json", Some(crypto))?;
     let base = root.join("accounts");
     let Ok(entries) = fs::read_dir(&base) else {
-        return Vec::new();
+        return Ok(());
+    };
+    for entry in entries.filter_map(Result::ok) {
+        let dir = entry.path();
+        if !dir.is_dir() {
+            continue;
+        }
+        let Some(name) = dir.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        let config = dir.join("config.json");
+        let _ = secrets::read_file(&config, Purpose::Config, name, Some(crypto))?;
+    }
+    Ok(())
+}
+
+/// Every locally configured account id, sorted.
+pub fn list() -> Result<Vec<String>, String> {
+    let crypto = secrets::crypto()?;
+    let root = root()?;
+    let base = root.join("accounts");
+    let Ok(entries) = fs::read_dir(&base) else {
+        return Ok(Vec::new());
     };
     let mut accounts: Vec<String> = entries
         .filter_map(Result::ok)
         .filter(|entry| entry.path().is_dir())
-        .filter_map(|entry| account_of(&entry.path()))
+        .filter_map(|entry| account_of(&entry.path(), crypto))
         .collect();
     accounts.sort();
-    accounts
+    Ok(accounts)
+}
+
+/// Makes the plaintext session database of an account available for a running
+/// process. The database is encrypted at rest (see `secrets.rs`); SQLite needs
+/// a real file, so it is decrypted into the account directory for the run and
+/// sealed again on a clean stop.
+pub(crate) fn prepare_session(account: &str, crypto: Option<&Crypto>) -> Result<(), String> {
+    let session = session_path(account)?;
+    let wal = PathBuf::from(format!("{}-wal", session.display()));
+    let main_replaced = secrets::prepare_working_file(&session, Purpose::Session, account, crypto)?;
+    let wal_replaced = secrets::prepare_working_file(&wal, Purpose::SessionWal, account, crypto)?;
+    if main_replaced || wal_replaced {
+        let shm = PathBuf::from(format!("{}-shm", session.display()));
+        let _ = fs::remove_file(shm);
+    }
+    Ok(())
+}
+
+/// Seals the session database of an account and removes the plaintext copy.
+/// Must only run after the SQLite connection was closed.
+pub(crate) fn seal_session(account: &str, crypto: Option<&Crypto>) -> Result<(), String> {
+    if crypto.is_none() {
+        return Ok(());
+    }
+    let session = session_path(account)?;
+    let wal = PathBuf::from(format!("{}-wal", session.display()));
+    secrets::seal_working_file(&session, Purpose::Session, account, crypto)?;
+    if wal.exists() {
+        secrets::seal_working_file(&wal, Purpose::SessionWal, account, crypto)?;
+    } else {
+        secrets::discard_encrypted(&wal);
+    }
+    let shm = PathBuf::from(format!("{}-shm", session.display()));
+    let _ = fs::remove_file(shm);
+    Ok(())
+}
+
+/// Stores a fresh login session from the temporary login directory into the
+/// account. With a secret the session database is sealed; without one it is
+/// written plaintext with owner-only permissions, like the other backends do
+/// for a login from a terminal.
+pub(crate) fn store_login_session(
+    account: &str,
+    temp_file: &Path,
+    crypto: Option<&Crypto>,
+) -> Result<(), String> {
+    let bytes =
+        fs::read(temp_file).map_err(|e| format!("cannot store the Telegram session: {e}"))?;
+    if !bytes.starts_with(b"SQLite format 3\0") {
+        return Err("the login session is not a Telegram session database".into());
+    }
+    let temp_wal = PathBuf::from(format!("{}-wal", temp_file.display()));
+    let wal_bytes = if temp_wal.exists() {
+        Some(
+            fs::read(&temp_wal)
+                .map_err(|e| format!("cannot store the Telegram session log: {e}"))?,
+        )
+    } else {
+        None
+    };
+    let destination = session_path(account)?;
+    let destination_wal = PathBuf::from(format!("{}-wal", destination.display()));
+    let destination_shm = PathBuf::from(format!("{}-shm", destination.display()));
+    match crypto {
+        Some(crypto) => {
+            let frame = crypto
+                .seal(Purpose::Session, account, &bytes)
+                .map_err(|e| format!("cannot store the Telegram session: {e}"))?;
+            write_private(&secrets::enc_path(&destination), &frame)
+                .map_err(|e| format!("cannot store the Telegram session: {e}"))?;
+            match wal_bytes {
+                Some(wal) => {
+                    let frame = crypto
+                        .seal(Purpose::SessionWal, account, &wal)
+                        .map_err(|e| format!("cannot store the Telegram session log: {e}"))?;
+                    write_private(&secrets::enc_path(&destination_wal), &frame)
+                        .map_err(|e| format!("cannot store the Telegram session log: {e}"))?;
+                }
+                None => secrets::discard_encrypted(&destination_wal),
+            }
+            // Remove plaintext files an older version may have left behind.
+            let _ = fs::remove_file(&destination);
+            let _ = fs::remove_file(&destination_wal);
+            let _ = fs::remove_file(&destination_shm);
+        }
+        None => {
+            write_private(&destination, &bytes)
+                .map_err(|e| format!("cannot store the Telegram session: {e}"))?;
+            match wal_bytes {
+                Some(wal) => write_private(&destination_wal, &wal)
+                    .map_err(|e| format!("cannot store the Telegram session log: {e}"))?,
+                None => {
+                    let _ = fs::remove_file(&destination_wal);
+                }
+            }
+            let _ = fs::remove_file(&destination_shm);
+        }
+    }
+    Ok(())
 }
 
 /// Removes the local account and its session. It does not log the device out
@@ -363,9 +533,10 @@ pub fn validate_api_hash(raw: &str) -> Result<String, String> {
 
 /// Loads the credentials from the environment or `api.json`. They are never
 /// embedded at build time, so the API hash does not end up inside the binary.
-/// Missing credentials are not an error here: the login UI asks the user for
-/// them.
+/// `api.json` is sealed with the Corvus secret when one is available. Missing
+/// credentials are not an error here: the login UI asks the user for them.
 pub fn load_api_credentials() -> Result<Option<ApiCredentials>, String> {
+    let crypto = secrets::crypto()?;
     if let (Some(id), Some(hash)) = (
         non_empty_env("CORVUS_GRAM_API_ID").or_else(|| non_empty_env("CORVUS_TELEGRAM_API_ID")),
         non_empty_env("CORVUS_GRAM_API_HASH").or_else(|| non_empty_env("CORVUS_TELEGRAM_API_HASH")),
@@ -378,9 +549,13 @@ pub fn load_api_credentials() -> Result<Option<ApiCredentials>, String> {
         }));
     }
     let path = api_config_path()?;
-    let Ok(text) = fs::read_to_string(&path) else {
+    let bytes = secrets::read_file(&path, Purpose::Api, "api.json", crypto)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let Some(bytes) = bytes else {
         return Ok(None);
     };
+    let text = String::from_utf8(bytes)
+        .map_err(|_| format!("cannot parse {}: not UTF-8", path.display()))?;
     let saved: ApiCredentials =
         serde_json::from_str(&text).map_err(|e| format!("cannot parse {}: {e}", path.display()))?;
     let api_id = validate_api_id(&saved.api_id.to_string())?;
@@ -388,22 +563,19 @@ pub fn load_api_credentials() -> Result<Option<ApiCredentials>, String> {
     Ok(Some(ApiCredentials { api_id, api_hash }))
 }
 
-/// Stores API credentials in `api.json`, readable only by the current user.
+/// Stores API credentials in `api.json`, sealed with the Corvus secret when one
+/// is available and readable only by the current user.
 pub fn save_api_credentials(credentials: &ApiCredentials) -> Result<(), String> {
     let id = validate_api_id(&credentials.api_id.to_string())?;
     let hash = validate_api_hash(&credentials.api_hash)?;
-    let root = root()?;
-    fs::create_dir_all(&root).map_err(|e| format!("cannot create the data directory: {e}"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&root, fs::Permissions::from_mode(0o700));
-    }
+    ensure_root()?;
+    let crypto = secrets::crypto()?;
     let path = api_config_path()?;
     let value = serde_json::json!({"apiId": id, "apiHash": hash});
     let bytes =
         serde_json::to_vec_pretty(&value).map_err(|e| format!("cannot encode credentials: {e}"))?;
-    write_private(&path, &bytes).map_err(|e| format!("cannot write {}: {e}", path.display()))
+    secrets::write_file(&path, Purpose::Api, "api.json", &bytes, crypto)
+        .map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
 
 #[cfg(test)]

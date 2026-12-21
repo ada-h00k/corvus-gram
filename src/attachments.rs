@@ -5,6 +5,7 @@
 //! `tg_<dialog id>_<message id>_<index>`; the bytes are downloaded on demand
 //! and cached under `attachments/` inside the account directory.
 
+use crate::secrets::{self, Crypto, Purpose};
 use grammers_client::media::{Media, PhotoSize};
 use grammers_client::message::Message;
 use serde_json::{json, Value};
@@ -58,6 +59,38 @@ fn fallback_name(prefix: &str, message_id: i32, content_type: &str) -> String {
     format!("{prefix}_{message_id}.{ext}")
 }
 
+/// Cleans a file name chosen by a Telegram sender. The name is only displayed
+/// and passed on to Corvus, never used as a local path, but Corvus may save a
+/// file under it: path separators, control characters and the characters
+/// Windows forbids must not survive.
+pub fn sanitize_filename(raw: &str) -> Option<String> {
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or("");
+    let cleaned: String = base
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let cleaned = cleaned.trim().trim_start_matches('.').trim();
+    let cleaned: String = cleaned.chars().take(200).collect();
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned)
+    }
+}
+
+/// The name bound into the authentication of an attachment file. It names the
+/// account and the file, so a frame cannot be moved to another attachment or
+/// account.
+fn attachment_name(account: &str, id: &str, extension: &str) -> String {
+    format!("{account}/{id}{extension}")
+}
+
 /// Returns the displayable attachment of one message and the media to download.
 ///
 /// Telegram puts at most one media in a message. Unsupported media kinds
@@ -90,7 +123,7 @@ pub fn extract_attachment(message: &Message, peer_dialog_id: i64) -> Option<(Val
                 .to_string();
             let filename = document
                 .name()
-                .map(str::to_owned)
+                .and_then(sanitize_filename)
                 .unwrap_or_else(|| fallback_name("file", message_id, &content_type));
             let mut value = json!({
                 "id": id,
@@ -111,7 +144,7 @@ pub fn extract_attachment(message: &Message, peer_dialog_id: i64) -> Option<(Val
             let content_type = document.mime_type().unwrap_or("image/webp").to_string();
             let filename = document
                 .name()
-                .map(str::to_owned)
+                .and_then(sanitize_filename)
                 .unwrap_or_else(|| fallback_name("sticker", message_id, &content_type));
             let mut value = json!({
                 "id": id,
@@ -132,12 +165,22 @@ pub fn extract_attachment(message: &Message, peer_dialog_id: i64) -> Option<(Val
     Some((item, media))
 }
 
-/// Writes the small metadata JSON next to the cached file.
+/// Writes the small metadata JSON next to the cached file, sealed with the
+/// Corvus secret when one is available.
 pub fn store_meta(account: &str, id: &str, meta: &Value) {
+    let Ok(crypto) = secrets::crypto() else {
+        return;
+    };
     if let Ok(path) = crate::accounts::attachment_meta_path(account, id) {
         if let Ok(bytes) = serde_json::to_vec_pretty(meta) {
             let _ = crate::accounts::create_attachments_dir(account);
-            let _ = crate::accounts::write_private(&path, &bytes);
+            let _ = secrets::write_file(
+                &path,
+                Purpose::AttachmentMeta,
+                &attachment_name(account, id, ".json"),
+                &bytes,
+                crypto,
+            );
         }
     }
 }
@@ -152,24 +195,81 @@ pub fn delete_cached(account: &str, id: &str) {
     }
 }
 
-/// Reads the cached bytes, if they were downloaded before.
-pub fn read_cached(account: &str, id: &str) -> Option<Vec<u8>> {
-    let path = crate::accounts::attachment_cache_path(account, id).ok()?;
-    let metadata = std::fs::metadata(&path).ok()?;
-    if metadata.len() > MAX_ATTACHMENT_BYTES {
-        return None;
+/// Encrypts plaintext attachments an older version left behind. Runs once when
+/// the daemon starts with an unlocked keyring.
+pub fn migrate_plaintext(account: &str, crypto: Option<&Crypto>) -> Result<(), String> {
+    let Some(crypto) = crypto else {
+        return Ok(());
+    };
+    let dir = crate::accounts::attachments_dir(account)?;
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Ok(());
+    };
+    for entry in entries.filter_map(Result::ok) {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        let (id, purpose, extension) = if let Some(id) = name.strip_suffix(".json") {
+            (id, Purpose::AttachmentMeta, ".json")
+        } else if let Some(id) = name.strip_suffix(".bin") {
+            (id, Purpose::Attachment, ".bin")
+        } else {
+            continue;
+        };
+        if parse_attachment_id(id).is_err() {
+            continue;
+        }
+        let data =
+            std::fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        if secrets::is_frame(&data) {
+            continue;
+        }
+        let frame = crypto.seal(purpose, &attachment_name(account, id, extension), &data)?;
+        crate::accounts::write_private(&path, &frame)
+            .map_err(|e| format!("cannot encrypt {}: {e}", path.display()))?;
     }
-    std::fs::read(path).ok()
+    Ok(())
+}
+
+/// Reads the cached bytes, if they were downloaded before. An encrypted copy is
+/// opened with the Corvus secret; a plaintext copy from an older version is
+/// returned and sealed in place.
+pub fn read_cached(account: &str, id: &str) -> Result<Option<Vec<u8>>, String> {
+    let crypto = secrets::crypto()?;
+    let path = crate::accounts::attachment_cache_path(account, id)?;
+    let metadata = match std::fs::metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("cannot read the cached attachment: {error}")),
+    };
+    // A sealed file carries a 45-byte header and tag on top of the data.
+    if metadata.len() > MAX_ATTACHMENT_BYTES + 1024 {
+        return Ok(None);
+    }
+    secrets::read_file(
+        &path,
+        Purpose::Attachment,
+        &attachment_name(account, id, ".bin"),
+        crypto,
+    )
 }
 
 /// Where a download is staged before it is moved into place.
 pub fn temp_path(account: &str, id: &str) -> Result<std::path::PathBuf, String> {
+    parse_attachment_id(id)?;
     let dir = crate::accounts::create_attachments_dir(account)?;
     Ok(dir.join(format!("{id}.tmp")))
 }
 
-/// Moves a finished download from its staging file into the cache.
+/// Moves a finished download from its staging file into the cache. The cached
+/// file is sealed with the Corvus secret when one is available and is written
+/// atomically with owner-only permissions.
 pub fn commit_download(account: &str, id: &str, staged: &Path) -> Result<Vec<u8>, String> {
+    let crypto = secrets::crypto()?;
     let metadata = std::fs::metadata(staged)
         .map_err(|e| format!("cannot read the downloaded attachment: {e}"))?;
     if metadata.len() > MAX_ATTACHMENT_BYTES {
@@ -179,19 +279,18 @@ pub fn commit_download(account: &str, id: &str, staged: &Path) -> Result<Vec<u8>
     let bytes =
         std::fs::read(staged).map_err(|e| format!("cannot read the downloaded attachment: {e}"))?;
     let target = crate::accounts::attachment_cache_path(account, id)?;
-    match std::fs::rename(staged, &target) {
-        Ok(()) => {}
-        Err(_) => {
-            std::fs::copy(staged, &target)
-                .map_err(|e| format!("cannot store the downloaded attachment: {e}"))?;
-            let _ = std::fs::remove_file(staged);
+    let name = attachment_name(account, id, ".bin");
+    let result = match crypto {
+        Some(crypto) => {
+            let frame = crypto.seal(Purpose::Attachment, &name, &bytes)?;
+            crate::accounts::write_private(&target, &frame)
+                .map_err(|e| format!("cannot store the downloaded attachment: {e}"))
         }
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600));
-    }
+        None => crate::accounts::write_private(&target, &bytes)
+            .map_err(|e| format!("cannot store the downloaded attachment: {e}")),
+    };
+    let _ = std::fs::remove_file(staged);
+    result?;
     Ok(bytes)
 }
 
@@ -215,6 +314,35 @@ mod tests {
         assert!(parse_attachment_id("xmpp_123").is_err());
         assert!(parse_attachment_id("tg_1_x_0").is_err());
         assert!(parse_attachment_id("tg_1_2").is_err());
+    }
+
+    #[test]
+    fn sender_file_names_are_cleaned() {
+        assert_eq!(
+            sanitize_filename("holiday.jpg").as_deref(),
+            Some("holiday.jpg")
+        );
+        assert_eq!(
+            sanitize_filename("../../etc/passwd").as_deref(),
+            Some("passwd")
+        );
+        assert_eq!(
+            sanitize_filename("..\\windows\\system32\\evil.exe").as_deref(),
+            Some("evil.exe")
+        );
+        assert_eq!(
+            sanitize_filename(".hidden\n.txt").as_deref(),
+            Some("hidden_.txt")
+        );
+        assert_eq!(
+            sanitize_filename("a:b?c*d.txt").as_deref(),
+            Some("a_b_c_d.txt")
+        );
+        assert_eq!(sanitize_filename(".."), None);
+        assert_eq!(sanitize_filename("   "), None);
+        assert_eq!(sanitize_filename(""), None);
+        let long = "x".repeat(300);
+        assert_eq!(sanitize_filename(&long).map(|name| name.len()), Some(200));
     }
 
     #[test]
