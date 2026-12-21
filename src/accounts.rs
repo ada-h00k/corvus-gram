@@ -306,12 +306,10 @@ pub fn load_config(account: &str) -> Result<AccountConfig, String> {
     let crypto = secrets::crypto()?;
     let path = account_dir(account)?.join("config.json");
     let bytes = secrets::read_file(&path, Purpose::Config, &directory_name(account), crypto)
-        .map_err(|e| format!("cannot read the account configuration {account:?}: {e}"))?
-        .ok_or_else(|| {
-            format!("cannot read the account configuration {account:?}: no such file")
-        })?;
+        .map_err(|e| format!("cannot read the account configuration: {e}"))?
+        .ok_or_else(|| "cannot read the account configuration: no such file".to_owned())?;
     serde_json::from_slice(&bytes)
-        .map_err(|e| format!("cannot parse the account configuration {account:?}: {e}"))
+        .map_err(|e| format!("cannot parse the account configuration: {e}"))
 }
 
 pub fn save_config(config: &AccountConfig) -> Result<(), String> {
@@ -489,9 +487,9 @@ pub(crate) fn store_login_session(
 pub fn remove(account: &str) -> Result<(), String> {
     let dir = account_dir(account)?;
     if !dir.exists() {
-        return Err(format!("no such account: {account}"));
+        return Err("no such account".to_owned());
     }
-    fs::remove_dir_all(&dir).map_err(|e| format!("cannot remove the account {account:?}: {e}"))
+    fs::remove_dir_all(&dir).map_err(|e| format!("cannot remove the account: {e}"))
 }
 
 /// Application credentials from <https://my.telegram.org>.
