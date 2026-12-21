@@ -33,7 +33,12 @@ Telegram requires an API ID and API hash from
    writes after you enter the values there.
 
 The credentials are never embedded at build time, so the API hash does not
-end up in the executable.
+end up in the executable. When Corvus starts `corvus-gram` it passes its unlock
+secret in `CORVUS_CLI_SECRET` (and the replaced secret in
+`CORVUS_CLI_SECRET_PREVIOUS` after a passphrase change); `api.json` is then
+sealed with that secret like the rest of the account data. Without the secret
+(a start from a terminal), `api.json` stays plaintext with mode `0600` on Unix
+and encrypted data refuses to open.
 
 If none is set, `corvus-gram login` reports `ready` with `needApi: true`
 and the access points wait until the credentials are supplied.
@@ -45,14 +50,41 @@ The data directory follows the XDG rules: `$XDG_DATA_HOME/corvus-gram`, or
 `CORVUS_GRAM_DATA_DIR` overrides it. An existing `corvus-telegram` data
 directory from older builds is reused until a `corvus-gram` directory exists.
 
-- `api.json` – Telegram API credentials (`0600`).
-- `accounts/<hash>/session.sqlite` – one Telegram session per account.
-- `accounts/<hash>/config.json` – account id, user id, name and optional phone.
-- `accounts/<hash>/attachments/` – cached incoming attachments and metadata.
+- `keyring.enc` – wraps a random master key with `CORVUS_CLI_SECRET` (`0600`).
+- `api.json` – Telegram API credentials, sealed at rest (plaintext `0600` only
+  without the secret).
+- `accounts/<hash>/session.sqlite.enc` – the sealed Telegram session (the
+  plaintext `session.sqlite` exists only while the daemon runs, or from an
+  older version without the secret).
+- `accounts/<hash>/config.json` – account id, user id, name and optional phone,
+  sealed at rest.
+- `accounts/<hash>/attachments/` – cached incoming attachments and metadata,
+  sealed at rest.
 - `login/` – temporary sessions while an interactive login is in progress.
 
-The account id is `tg:<Telegram user id>`. Directory names are opaque FNV-1a
-hashes of the account id.
+The account id is `tg:<Telegram user id>`. Directory names are stable FNV-1a
+hashes of the account id. The hash is not a secret and does not hide the id by
+itself; the directory permissions and the encryption protect the data.
+
+## Encryption at rest
+
+Corvus unlocks its history with the system keychain or a passphrase and passes
+that secret to `corvus-cli`, `corvus-matrix`, `corvus-irc` and `corvus-gram`
+in `CORVUS_CLI_SECRET`. `corvus-gram` encrypts its data with the same scheme as
+`corvus-cli`: `keyring.enc` wraps a random master key with a key derived from
+the secret by Argon2id (64 MiB, 3 passes, 1 lane). Every sealed file is an
+XChaCha20-Poly1305 frame whose purpose and file name are authenticated; each
+purpose has its own subkey. Without a secret the files stay plaintext with
+owner-only permissions, so a manual start from a terminal still works; a
+keyring that exists without a secret is a hard error. Plaintext files from
+older versions are sealed on first use.
+
+The Telegram session is a SQLite database, which needs a real file while it is
+open. `corvus-gram` decrypts it into the account directory when the daemon
+starts and seals it again on a clean stop. If the process crashes, the
+plaintext database stays on disk with mode `0600` inside the `0700` account
+directory; the next start picks it up and seals it again. The API hash never
+appears in logs.
 
 ## Command line
 
@@ -86,6 +118,9 @@ stdin and writes responses and notifications on stdout. Supported methods:
 - Messages and attachments: `send` (with `editTimestamp` for an edit),
   `remoteDelete` (delete a message for everyone), `sendReaction`,
   `getAttachment` / `downloadAttachment`, `deleteAttachment`, `sendTyping`.
+  After every successful new `send` the whole chat (direct chat, group or
+  channel) is marked as read on Telegram; if the marking fails, the send still
+  succeeds.
 - History: `getHistory` returns the newest messages of a direct chat or group.
   `historyImportStatus`, `fetchHistoryImport` and `completeHistoryImport` page
   through every dialog once after the account is added. The completion marker is
@@ -97,7 +132,7 @@ stdin and writes responses and notifications on stdout. Supported methods:
   `listIdentities`.
 - `logout -a <account>` removes the local account directory.
 
-Notifications: `receive` with a Signal-shaped envelope (including edits and
+Notifications: `receive` with a Signal-shaped envelope (messages, edits and
 reaction changes), `roomsChanged`, `contactsChanged` and
 `attachmentDownloaded`.
 
@@ -108,11 +143,14 @@ and reactions since 1.1.0).
 ## Security notes
 
 - The session database contains the Telegram login session; keep the data
-  directory private (`0700`, files `0600`).
+  directory private (`0700`, files `0600`). With the Corvus secret the session,
+  API credentials, account configurations and attachments are encrypted at rest
+  (see **Encryption at rest**).
 - The backend never writes API credentials, phone numbers or login codes to
-  logs.
-- Corvus history is encrypted locally; Telegram cloud traffic is transported
-  encrypted but stored on Telegram servers without end-to-end encryption.
+  logs. File names chosen by Telegram senders are cleaned before they are passed
+  to Corvus.
+- Telegram cloud traffic is transported encrypted but stored on Telegram servers
+  without end-to-end encryption; Corvus history is encrypted locally.
 
 ## Tests and checks
 

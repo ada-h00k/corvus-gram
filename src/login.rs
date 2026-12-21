@@ -112,6 +112,17 @@ impl Login {
                 .await
                 .map_err(|e| format!("cannot create the login session: {e}"))?,
         );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Err(error) =
+                std::fs::set_permissions(&session_file, std::fs::Permissions::from_mode(0o600))
+            {
+                drop(session);
+                remove_session_file(&session_file);
+                return Err(format!("cannot protect the login session: {error}"));
+            }
+        }
         let SenderPool {
             runner,
             updates: _updates,
@@ -123,6 +134,8 @@ impl Login {
             Ok(_) => {}
             Err(error) => {
                 client.disconnect();
+                drop(client);
+                drop(session);
                 remove_session_file(&session_file);
                 return Err(format!("cannot connect to Telegram: {error}"));
             }
@@ -336,68 +349,52 @@ async fn finish_authorized(
     name: String,
 ) -> Result<String, String> {
     let account = format!("tg:{user_id}");
-    let temp = login.client.take().map(|state| {
+    let Some((temp_file, session)) = login.client.take().map(|state| {
         let file = state.session_file.clone();
         let session = Arc::clone(&state.session);
         state.shutdown();
         (file, session)
-    });
-    accounts::create_account_dir(&account)?;
-    // Wait until the connection pool task has dropped its session handle, so
-    // SQLite has closed the database before its files are copied.
-    if let Some((_, session)) = temp.as_ref() {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while Arc::strong_count(session) > 1 && tokio::time::Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        if Arc::strong_count(session) > 1 {
-            return Err("the login session did not close in time".into());
-        }
-    }
-
-    let destination = accounts::session_path(&account)?;
-    let destination_wal = PathBuf::from(format!("{}-wal", destination.display()));
-    let destination_shm = PathBuf::from(format!("{}-shm", destination.display()));
-    let _ = std::fs::remove_file(&destination_wal);
-    let _ = std::fs::remove_file(&destination_shm);
-
-    if let Some((temp_file, _)) = temp.as_ref() {
-        let temp_wal = PathBuf::from(format!("{}-wal", temp_file.display()));
-        if let Err(error) = std::fs::copy(temp_file, &destination) {
-            remove_session_file(temp_file);
-            return Err(format!("cannot store the Telegram session: {error}"));
-        }
-        if temp_wal.exists() {
-            if let Err(error) = std::fs::copy(&temp_wal, &destination_wal) {
-                remove_session_file(temp_file);
-                let _ = std::fs::remove_file(&destination);
-                return Err(format!("cannot store the Telegram session log: {error}"));
-            }
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&destination, std::fs::Permissions::from_mode(0o600));
-            if destination_wal.exists() {
-                let _ = std::fs::set_permissions(
-                    &destination_wal,
-                    std::fs::Permissions::from_mode(0o600),
-                );
-            }
-        }
-        remove_session_file(temp_file);
-    } else {
+    }) else {
         return Err("the login session disappeared before it could be saved".into());
+    };
+    // Wait until the connection pool task has dropped its session handle, then
+    // close the last handle ourselves so SQLite checkpoints its database before
+    // the files are stored and the temporary session can be removed.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while Arc::strong_count(&session) > 1 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
+    let closed = Arc::strong_count(&session) <= 1;
+    drop(session);
+    let result = if closed {
+        store_authorized(login, &account, user_id, &name, &temp_file).await
+    } else {
+        Err("the login session did not close in time".into())
+    };
+    // The temporary session is a login credential: it must never stay behind
+    // when anything fails after the client was taken down.
+    remove_session_file(&temp_file);
+    result.map(|()| account)
+}
 
+async fn store_authorized(
+    login: &Login,
+    account: &str,
+    user_id: i64,
+    name: &str,
+    temp_file: &Path,
+) -> Result<(), String> {
+    let crypto = crate::secrets::crypto()?;
+    accounts::create_account_dir(account)?;
+    accounts::store_login_session(account, temp_file, crypto)?;
     let config = AccountConfig {
-        account: account.clone(),
+        account: account.to_owned(),
         user_id,
-        name: name.clone(),
+        name: name.to_owned(),
         phone: login.phone_number.clone(),
     };
     accounts::save_config(&config)?;
-    Ok(account)
+    Ok(())
 }
 
 pub async fn run() -> Result<(), String> {

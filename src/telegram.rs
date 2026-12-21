@@ -9,6 +9,7 @@ use crate::accounts;
 use crate::attachments;
 use crate::envelope;
 use crate::protocol;
+use crate::secrets;
 use base64::Engine;
 use grammers_client::client::MessageIter;
 use grammers_client::message::{InputMessage, InputReactions};
@@ -114,9 +115,14 @@ impl Daemon {
 
 pub async fn serve(account: &str) -> Result<(), String> {
     let config = accounts::load_config(account)?;
+    let crypto = secrets::crypto()?;
     let credentials = accounts::load_api_credentials()?
         .ok_or_else(|| "Telegram API credentials are missing; log in again".to_string())?;
     accounts::create_account_dir(account)?;
+    attachments::migrate_plaintext(account, crypto)?;
+    // SQLite needs a real file: decrypt the sealed session for this run; a clean
+    // stop seals it again and removes the plaintext copy.
+    accounts::prepare_session(account, crypto)?;
 
     let session = Arc::new(
         SqliteSession::open(accounts::session_path(account)?)
@@ -211,6 +217,22 @@ pub async fn serve(account: &str) -> Result<(), String> {
                 None | Some(Command::Shutdown) => {
                     let _ = update_stream.sync_update_state().await;
                     client.disconnect();
+                    drop(update_stream);
+                    // Wait until the connection pool task has released its
+                    // session handle, so SQLite has closed the database before
+                    // the plaintext copy is sealed.
+                    let deadline =
+                        tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+                    while Arc::strong_count(&session) > 1
+                        && tokio::time::Instant::now() < deadline
+                    {
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                    let closed = Arc::strong_count(&session) <= 1;
+                    drop(session);
+                    if closed {
+                        accounts::seal_session(account, crypto)?;
+                    }
                     return Ok(());
                 }
                 Some(Command::Rpc(request)) => {
@@ -588,6 +610,16 @@ fn target_peer_id(params: &Value) -> Result<PeerId, String> {
     parse_peer_key(raw)
 }
 
+/// Marks the whole chat as read after a successful send: writing a message
+/// means the earlier messages were read. Best effort: a failure is logged and
+/// does not fail a send that already went out.
+async fn mark_messages_read_after_send(client: &Client, peer_ref: PeerRef) -> Result<(), String> {
+    client
+        .mark_as_read(peer_ref)
+        .await
+        .map_err(|e| format!("cannot mark the chat as read: {e}"))
+}
+
 async fn peer_ref_for(
     client: &Client,
     session: &Arc<SqliteSession>,
@@ -756,6 +788,9 @@ async fn handle_send(
             }
         }
     }
+    if let Err(error) = mark_messages_read_after_send(client, peer_ref).await {
+        eprintln!("corvus-gram: {error}");
+    }
     Ok(json!({
         "timestamp": first_timestamp.unwrap_or_else(envelope::now_ms),
     }))
@@ -824,7 +859,7 @@ async fn handle_get_attachment(
     if index != 0 {
         return Err("the attachment no longer exists".into());
     }
-    if let Some(bytes) = attachments::read_cached(&daemon.account, id) {
+    if let Some(bytes) = attachments::read_cached(&daemon.account, id)? {
         return Ok(json!({
             "data": base64::engine::general_purpose::STANDARD.encode(bytes),
         }));
@@ -849,9 +884,19 @@ async fn handle_get_attachment(
         }
     }
     let staged = attachments::temp_path(&daemon.account, id)?;
-    let mut file = tokio::fs::File::create(&staged)
-        .await
-        .map_err(|e| format!("cannot create the attachment file: {e}"))?;
+    let std_file = {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        options
+            .open(&staged)
+            .map_err(|e| format!("cannot create the attachment file: {e}"))?
+    };
+    let mut file = tokio::fs::File::from_std(std_file);
     let mut download = client.iter_download(&media);
     let mut total: u64 = 0;
     loop {
