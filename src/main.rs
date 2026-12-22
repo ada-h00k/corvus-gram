@@ -138,6 +138,7 @@ fn describe() -> Result<serde_json::Value, String> {
             "groups",
             "rooms",
             "profiles",
+            "contact_profiles",
             "edits",
             "deletes",
             "reactions"
@@ -214,6 +215,7 @@ mod tests {
             "groups",
             "rooms",
             "profiles",
+            "contact_profiles",
             "edits",
             "deletes",
             "reactions",

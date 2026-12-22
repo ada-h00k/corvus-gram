@@ -1774,6 +1774,68 @@ async fn download_profile_photo(
     Ok(Some(bytes))
 }
 
+fn contact_profile_json(
+    name: &str,
+    username: &str,
+    phone: &str,
+    user_id: i64,
+    about: &str,
+) -> Value {
+    let phone = phone.trim();
+    let address = if phone.is_empty() {
+        user_id.to_string()
+    } else {
+        phone.to_owned()
+    };
+    json!({
+        "name": name.trim(),
+        "username": username.trim(),
+        "address": address,
+        "about": about.trim(),
+    })
+}
+
+/// Loads a Telegram user's profile for the Corvus profile card. `recipient` is
+/// a `tg:<user id>` key or a bare user id. Telegram's full user record carries
+/// the about text; the basic user record carries name, username and phone.
+async fn get_contact_profile(
+    client: &Client,
+    session: &Arc<SqliteSession>,
+    params: &Value,
+) -> Result<Value, String> {
+    let peer_id = target_peer_id(params)?;
+    if peer_id.kind() != PeerKind::User {
+        return Err("contact profiles are only available for Telegram users".into());
+    }
+    let peer_ref = peer_ref_for(client, session, peer_id).await?;
+    let response = client
+        .invoke(&tl::functions::users::GetFullUser {
+            id: peer_ref.into(),
+        })
+        .await
+        .map_err(|e| format!("cannot load the Telegram profile: {e}"))?;
+    let tl::enums::users::UserFull::Full(payload) = response;
+    let tl::enums::UserFull::Full(full) = payload.full_user;
+    let about = full.about.unwrap_or_default();
+    let user = payload
+        .users
+        .into_iter()
+        .find_map(|user| match user {
+            tl::enums::User::User(raw) if raw.id == full.id => Some(raw),
+            _ => None,
+        })
+        .ok_or("Telegram did not return the user's profile")?;
+    let username = user.username.clone().unwrap_or_default();
+    let phone = user.phone.clone().unwrap_or_default();
+    let mut name = name_from_raw_user(&user);
+    if name == envelope::direct_key(user.id) {
+        name.clear();
+    }
+    Ok(contact_profile_json(
+        &name, &username, &phone, user.id, &about,
+    ))
+}
+
 async fn get_profile(
     client: &Client,
     session: &Arc<SqliteSession>,
@@ -2021,6 +2083,7 @@ async fn handle_rpc(
         "createRoom" => create_room(client, session, daemon, params).await,
         "leaveRoom" => leave_room(client, session, daemon, params).await,
         "getProfile" => get_profile(client, session, daemon).await,
+        "getContactProfile" => get_contact_profile(client, session, params).await,
         "updateProfile" => update_profile(client, session, params).await,
         "getAvatar" => Ok(json!({})),
         "sendTyping" => Ok(json!({})),
@@ -2041,5 +2104,18 @@ mod tests {
         assert_eq!(direct.bot_api_dialog_id(), Some(42));
         let group = target_peer_id(&json!({"groupIds": ["g:tg:-100123"]})).expect("a group peer");
         assert_eq!(group.bot_api_dialog_id(), Some(-100123));
+    }
+
+    #[test]
+    fn contact_profile_prefers_the_phone_and_falls_back_to_the_user_id() {
+        let profile = contact_profile_json("  Alice  ", "alice", " +49111 ", 42, " Hi ");
+        assert_eq!(profile["name"], json!("Alice"));
+        assert_eq!(profile["username"], json!("alice"));
+        assert_eq!(profile["address"], json!("+49111"));
+        assert_eq!(profile["about"], json!("Hi"));
+        let profile = contact_profile_json("", "", "", 42, "");
+        assert_eq!(profile["name"], json!(""));
+        assert_eq!(profile["address"], json!("42"));
+        assert_eq!(profile["about"], json!(""));
     }
 }

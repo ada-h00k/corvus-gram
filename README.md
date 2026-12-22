@@ -128,8 +128,9 @@ stdin and writes responses and notifications on stdout. Supported methods:
 - Contacts and peers: `listContacts` (contacts and private chats with their
   newest message), `resolvePeer`.
 - Groups and channels: `listGroups`, `joinRoom`, `createRoom`, `leaveRoom`.
-- Profile and account: `getProfile`, `updateProfile`, `getAvatar`,
-  `listIdentities`.
+- Profile and account: `getProfile`, `updateProfile`, `getContactProfile`
+  (takes `recipient` as `tg:<user id>` and returns `name`, `username`,
+  `address` and `about`), `getAvatar`, `listIdentities`.
 - `logout -a <account>` removes the local account directory.
 
 Notifications: `receive` with a Signal-shaped envelope (messages, edits and
@@ -137,8 +138,8 @@ reaction changes), `roomsChanged`, `contactsChanged` and
 `attachmentDownloaded`.
 
 `describe` lists the capabilities `text`, `attachments`, `groups`, `rooms`,
-`profiles`, `edits`, `deletes` and `reactions` (edits, deletes for everyone
-and reactions since 1.1.0).
+`profiles`, `contact_profiles`, `edits`, `deletes` and `reactions` (edits,
+deletes for everyone and reactions since 1.1.0; contact profiles since 1.3.0).
 
 ## Security notes
 
