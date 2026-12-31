@@ -22,12 +22,16 @@ use grammers_client::update::Update;
 use grammers_client::{Client, SenderPool};
 use grammers_session::storages::SqliteSession;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, Mutex};
 
 const MAX_AVATAR_BYTES: usize = 5 * 1024 * 1024;
+/// How many ids of messages sent over JSON-RPC are remembered to skip their
+/// echoed updates. The echo arrives right after the send; an id that fell off
+/// the list only causes a message Corvus drops by timestamp and author.
+const MAX_SELF_SENT: usize = 256;
 
 enum Command {
     Rpc(protocol::Request),
@@ -48,6 +52,9 @@ struct Daemon {
     /// Known reaction state per message (`reactor -> emoji`), to derive the
     /// additions and removals from Telegram's full-state reaction updates.
     reaction_state: Mutex<HashMap<(i64, i32), BTreeMap<String, String>>>,
+    /// Chat and message ids of messages sent over JSON-RPC; the echoed
+    /// outgoing update for them is skipped instead of applied a second time.
+    self_sent: Mutex<VecDeque<(i64, i32)>>,
 }
 
 struct ImportChat {
@@ -110,6 +117,27 @@ impl Daemon {
         if let Some(value) = incoming.to_envelope() {
             self.notify("receive", json!({"envelope": value}));
         }
+    }
+}
+
+/// Remembers a message id sent over JSON-RPC so its outgoing update is skipped.
+async fn remember_self_sent(daemon: &Daemon, dialog_id: i64, msg_id: i32) {
+    let mut list = daemon.self_sent.lock().await;
+    if list.len() >= MAX_SELF_SENT {
+        list.pop_front();
+    }
+    list.push_back((dialog_id, msg_id));
+}
+
+/// Returns true when the outgoing update belongs to a message this daemon sent.
+async fn take_self_sent(daemon: &Daemon, dialog_id: i64, msg_id: i32) -> bool {
+    let mut list = daemon.self_sent.lock().await;
+    match list.iter().position(|entry| *entry == (dialog_id, msg_id)) {
+        Some(index) => {
+            list.remove(index);
+            true
+        }
+        None => false,
     }
 }
 
@@ -208,6 +236,7 @@ pub async fn serve(account: &str) -> Result<(), String> {
         edit_revisions: Mutex::new(HashMap::new()),
         last_self_edits: Mutex::new(HashMap::new()),
         reaction_state: Mutex::new(HashMap::new()),
+        self_sent: Mutex::new(VecDeque::new()),
     };
 
     loop {
@@ -263,6 +292,19 @@ async fn handle_update(
     match update {
         Update::NewMessage(message) => {
             if message.outgoing() {
+                let dialog_id = message.peer_id().bot_api_dialog_id().unwrap_or_default();
+                // A message sent by this daemon was already applied from the
+                // RPC answer; only show what another device sent.
+                if take_self_sent(daemon, dialog_id, message.id()).await {
+                    return;
+                }
+                // Saved Messages are not a chat, like in the history import.
+                if message.peer_id().bare_id() == Some(daemon.user_id) {
+                    return;
+                }
+                if let Some(value) = envelope::envelope_from_message(&message, daemon.user_id) {
+                    daemon.notify("receive", json!({"envelope": value}));
+                }
                 return;
             }
             if let Some(incoming) = envelope::incoming_from_message(&message) {
@@ -729,6 +771,7 @@ async fn handle_send(
         return Err("the message is empty".into());
     }
     let peer_id = target_peer_id(params)?;
+    let dialog_id = peer_id.bot_api_dialog_id().unwrap_or_default();
     let peer_ref = peer_ref_for(client, session, peer_id).await?;
 
     // An edit targets the original message, which Corvus identifies by its
@@ -746,7 +789,6 @@ async fn handle_send(
         }
         let msg_id = target.id();
         let original_ts = envelope::message_timestamp(&target);
-        let dialog_id = peer_id.bot_api_dialog_id().unwrap_or_default();
         let updates = client
             .invoke(&tl::functions::messages::EditMessage {
                 no_webpage: false,
@@ -778,11 +820,13 @@ async fn handle_send(
     let mut first_timestamp: Option<i64> = None;
     if files.is_empty() {
         let sent = send_text(client, peer_ref, &message).await?;
+        remember_self_sent(daemon, dialog_id, sent.id()).await;
         first_timestamp = Some(envelope::message_timestamp(&sent));
     } else {
         for (index, path) in files.iter().enumerate() {
             let caption = if index == 0 { message.as_str() } else { "" };
             let sent = send_file(client, peer_ref, path, caption).await?;
+            remember_self_sent(daemon, dialog_id, sent.id()).await;
             if first_timestamp.is_none() {
                 first_timestamp = Some(envelope::message_timestamp(&sent));
             }

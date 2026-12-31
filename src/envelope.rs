@@ -174,8 +174,10 @@ fn build_incoming(message: &Message) -> Option<Incoming> {
 
 /// Builds the envelope data of one incoming Telegram message.
 ///
-/// Messages sent by this account are skipped: Corvus already shows the
-/// optimistic preview of what it sent and finalizes it from the RPC answer.
+/// Messages sent by this account are skipped here; the daemon handles them
+/// separately. Own messages sent over JSON-RPC were already applied from the
+/// RPC answer, and own messages from another device go through
+/// [`envelope_from_message`].
 pub fn incoming_from_message(message: &Message) -> Option<Incoming> {
     if message.outgoing() {
         return None;
@@ -349,26 +351,20 @@ pub fn reaction_envelope(
     })
 }
 
-/// Builds an envelope for a stored or fetched message, including messages sent
-/// by this account. Own messages use the Signal-shaped `syncMessage.sentMessage`
-/// form so Corvus adds them as outgoing history without a pending preview.
-pub fn envelope_from_message(message: &Message, own_user_id: i64) -> Option<Value> {
-    let incoming = build_incoming(message)?;
+/// Builds the Signal-shaped `syncMessage.sentMessage` envelope for a message
+/// of this account from its parsed content and the chat key of the other side.
+pub fn own_message_envelope(
+    incoming: &Incoming,
+    destination: &str,
+    own_user_id: i64,
+) -> Option<Value> {
     let mut value = incoming.to_envelope()?;
-    if !message.outgoing() {
-        return Some(value);
-    }
-    let mut data = value
-        .as_object_mut()
-        .and_then(|object| object.remove("dataMessage"))?;
+    let mut data = value.as_object_mut()?.remove("dataMessage")?;
     if let Some(object) = data.as_object_mut() {
-        let peer_id = message.peer_id();
-        if let Some(dialog_id) = peer_id.bot_api_dialog_id() {
-            object.insert(
-                "destination".to_owned(),
-                Value::String(direct_key(peer_id.bare_id().unwrap_or(dialog_id))),
-            );
-        }
+        object.insert(
+            "destination".to_owned(),
+            Value::String(destination.to_owned()),
+        );
     }
     Some(json!({
         "source": direct_key(own_user_id),
@@ -378,6 +374,20 @@ pub fn envelope_from_message(message: &Message, own_user_id: i64) -> Option<Valu
         "encrypted": false,
         "syncMessage": {"sentMessage": data},
     }))
+}
+
+/// Builds an envelope for a stored or fetched message, including messages sent
+/// by this account. Own messages use the Signal-shaped `syncMessage.sentMessage`
+/// form so Corvus adds them as outgoing history without a pending preview.
+pub fn envelope_from_message(message: &Message, own_user_id: i64) -> Option<Value> {
+    let incoming = build_incoming(message)?;
+    if !message.outgoing() {
+        return incoming.to_envelope();
+    }
+    let peer_id = message.peer_id();
+    let dialog_id = peer_id.bot_api_dialog_id()?;
+    let destination = direct_key(peer_id.bare_id().unwrap_or(dialog_id));
+    own_message_envelope(&incoming, &destination, own_user_id)
 }
 
 #[cfg(test)]
@@ -486,6 +496,50 @@ mod tests {
         assert_eq!(other["dataMessage"]["reaction"]["isRemove"], json!(true));
         assert_eq!(other["dataMessage"]["reaction"]["emoji"], json!(""));
         assert!(other.get("syncMessage").is_none());
+    }
+
+    #[test]
+    fn own_messages_use_the_sync_form_with_the_chat_as_destination() {
+        let incoming = Incoming {
+            sender_key: "tg:1".into(),
+            sender_nick: "Me".into(),
+            body: "from my phone".into(),
+            attachments: vec![IncomingAttachment {
+                id: "tg_-100_1_0".into(),
+                content_type: "image/jpeg".into(),
+                filename: "photo_1.jpg".into(),
+                size: 123,
+                width: 10,
+                height: 20,
+            }],
+            ts_ms: 77,
+            encrypted: false,
+            group: Some(Group {
+                id: "tg:-100".into(),
+                name: "Friends".into(),
+            }),
+        };
+        let envelope = own_message_envelope(&incoming, "tg:-100", 1).expect("content");
+        assert_eq!(envelope["source"], json!("tg:1"));
+        assert_eq!(envelope["sourceUuid"], json!("tg:1"));
+        assert_eq!(envelope["timestamp"], json!(77));
+        assert!(envelope.get("dataMessage").is_none());
+        let sent = &envelope["syncMessage"]["sentMessage"];
+        assert_eq!(sent["destination"], json!("tg:-100"));
+        assert_eq!(sent["timestamp"], json!(77));
+        assert_eq!(sent["message"], json!("from my phone"));
+        assert_eq!(sent["groupInfo"]["groupId"], json!("tg:-100"));
+        assert_eq!(sent["groupInfo"]["groupName"], json!("Friends"));
+        assert_eq!(sent["attachments"][0]["id"], json!("tg_-100_1_0"));
+        assert_eq!(sent["attachments"][0]["size"], json!(123));
+
+        // Empty content produces no envelope.
+        let empty = Incoming {
+            body: " ".into(),
+            attachments: vec![],
+            ..incoming
+        };
+        assert!(own_message_envelope(&empty, "tg:2", 1).is_none());
     }
 
     #[test]
