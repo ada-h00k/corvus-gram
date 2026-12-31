@@ -1,8 +1,8 @@
 # corvus-gram
 
-Telegram backend for [Corvus](../Corvus). It is a separate program that Corvus
-starts and talks to over JSON-RPC, like `corvus-cli`, `corvus-matrix`,
-`corvus-irc` and `corvus-xmpp`.
+Telegram backend for [Corvus](https://github.com/ada-h00k/Corvus). It is a
+separate program that Corvus starts and talks to over JSON-RPC, like
+`corvus-cli`, `corvus-matrix`, `corvus-irc` and `corvus-xmpp`.
 
 ## Scope
 
