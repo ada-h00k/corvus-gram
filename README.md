@@ -10,6 +10,7 @@ starts and talks to over JSON-RPC, like `corvus-cli`, `corvus-matrix`,
 - Direct chats, groups and channels, contacts, sending and receiving text and
   attachments, profile name and avatar.
 - Editing and deleting messages and sending reactions, including changes made on other devices.
+- Typing indicators (sent when enabled in Corvus and shown for incoming typing) and reply quotes.
 - Telegram cloud chats are **not end-to-end encrypted**. Secret Chats are not
   supported.
 
@@ -117,7 +118,8 @@ stdin and writes responses and notifications on stdout. Supported methods:
 
 - Messages and attachments: `send` (with `editTimestamp` for an edit),
   `remoteDelete` (delete a message for everyone), `sendReaction`,
-  `getAttachment` / `downloadAttachment`, `deleteAttachment`, `sendTyping`.
+  `getAttachment` / `downloadAttachment`, `deleteAttachment`, `sendTyping`
+  (`stop: true` cancels the typing indicator).
   After every successful new `send` the whole chat (direct chat, group or
   channel) is marked as read on Telegram; if the marking fails, the send still
   succeeds.
@@ -133,13 +135,14 @@ stdin and writes responses and notifications on stdout. Supported methods:
   `address` and `about`), `getAvatar`, `listIdentities`.
 - `logout -a <account>` removes the local account directory.
 
-Notifications: `receive` with a Signal-shaped envelope (messages, edits and
-reaction changes), `roomsChanged`, `contactsChanged` and
-`attachmentDownloaded`.
+Notifications: `receive` with a Signal-shaped envelope (messages with reply
+quotes, edits, typing changes and reaction changes), `roomsChanged`,
+`contactsChanged` and `attachmentDownloaded`.
 
 `describe` lists the capabilities `text`, `attachments`, `groups`, `rooms`,
 `profiles`, `contact_profiles`, `edits`, `deletes` and `reactions` (edits,
-deletes for everyone and reactions since 1.1.0; contact profiles since 1.3.0).
+deletes for everyone and reactions since 1.1.0; contact profiles since 1.3.0;
+typing indicators and reply quotes since 1.4.0).
 
 ## Security notes
 

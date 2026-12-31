@@ -6,6 +6,7 @@
 
 use grammers_client::message::Message;
 use grammers_client::session::types::PeerKind;
+use grammers_client::tl;
 use serde_json::{json, Value};
 
 /// Local direct chat key of a Telegram user, `tg:<user id>`.
@@ -43,6 +44,16 @@ pub struct IncomingAttachment {
 }
 
 #[derive(Clone, Debug)]
+pub struct IncomingQuote {
+    /// Corvus timestamp of the quoted message (its latest revision when edited).
+    pub id: i64,
+    /// Local key of the quoted author, `tg:<user id>`.
+    pub author_key: String,
+    pub text: String,
+    pub content_type: String,
+}
+
+#[derive(Clone, Debug)]
 pub struct Incoming {
     pub sender_key: String,
     pub sender_nick: String,
@@ -51,6 +62,7 @@ pub struct Incoming {
     pub ts_ms: i64,
     pub encrypted: bool,
     pub group: Option<Group>,
+    pub quote: Option<IncomingQuote>,
 }
 
 impl Incoming {
@@ -85,6 +97,18 @@ impl Incoming {
         }
         if let Some(group) = &self.group {
             data["groupInfo"] = json!({"groupId": group.id, "groupName": group.name});
+        }
+        if let Some(quote) = &self.quote {
+            let mut value = json!({
+                "id": quote.id,
+                "authorNumber": quote.author_key,
+                "authorUuid": quote.author_key,
+                "text": quote.text,
+            });
+            if !quote.content_type.is_empty() {
+                value["attachments"] = json!([{"contentType": quote.content_type}]);
+            }
+            data["quote"] = value;
         }
         Some(json!({
             "sourceUuid": self.sender_key,
@@ -123,7 +147,63 @@ fn message_group(message: &Message) -> Option<Group> {
     })
 }
 
-fn build_incoming(message: &Message) -> Option<Incoming> {
+fn reply_quote_text(message: &Message) -> Option<String> {
+    match message.reply_header()? {
+        tl::enums::MessageReplyHeader::Header(header) => {
+            header.quote_text.filter(|text| !text.trim().is_empty())
+        }
+        _ => None,
+    }
+}
+
+/// Builds the quote of a reply from the original Telegram message. `message`
+/// is the reply and carries the optionally selected text fragment.
+fn quote_from_reply(message: &Message, reply: &Message, own_user_id: i64) -> Option<IncomingQuote> {
+    let peer_id = reply.peer_id();
+    let peer_dialog_id = peer_id.bot_api_dialog_id()?;
+    let original_ts = message_timestamp(reply);
+    let id = match reply.edit_date() {
+        Some(date) => edit_timestamp(original_ts, Some(date.as_millisecond()), reply.id()),
+        None => original_ts,
+    };
+    let sender_id = if reply.outgoing() {
+        own_user_id
+    } else {
+        reply
+            .sender_id()
+            .and_then(|id| id.bare_id())
+            .or_else(|| peer_id.bare_id())
+            .unwrap_or(0)
+    };
+    let selected = reply_quote_text(message);
+    let mut text = selected.unwrap_or_default();
+    if text.trim().is_empty() {
+        text = reply.text().to_string();
+    }
+    let content_type = crate::attachments::extract_attachment(reply, peer_dialog_id)
+        .map(|(value, _)| {
+            value["contentType"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string()
+        })
+        .unwrap_or_default();
+    if text.trim().is_empty() && content_type.is_empty() {
+        return None;
+    }
+    Some(IncomingQuote {
+        id,
+        author_key: direct_key(sender_id),
+        text,
+        content_type,
+    })
+}
+
+fn build_incoming(
+    message: &Message,
+    reply: Option<&Message>,
+    own_user_id: i64,
+) -> Option<Incoming> {
     let peer_id = message.peer_id();
     let peer_dialog_id = peer_id.bot_api_dialog_id()?;
 
@@ -160,6 +240,7 @@ fn build_incoming(message: &Message) -> Option<Incoming> {
         .to_string();
 
     let group = message_group(message);
+    let quote = reply.and_then(|reply| quote_from_reply(message, reply, own_user_id));
 
     Some(Incoming {
         sender_key,
@@ -169,6 +250,7 @@ fn build_incoming(message: &Message) -> Option<Incoming> {
         ts_ms: message_timestamp(message),
         encrypted: false,
         group,
+        quote,
     })
 }
 
@@ -178,11 +260,15 @@ fn build_incoming(message: &Message) -> Option<Incoming> {
 /// separately. Own messages sent over JSON-RPC were already applied from the
 /// RPC answer, and own messages from another device go through
 /// [`envelope_from_message`].
-pub fn incoming_from_message(message: &Message) -> Option<Incoming> {
+pub fn incoming_from_message(
+    message: &Message,
+    reply: Option<&Message>,
+    own_user_id: i64,
+) -> Option<Incoming> {
     if message.outgoing() {
         return None;
     }
-    build_incoming(message)
+    build_incoming(message, reply, own_user_id)
 }
 
 fn edit_body(edit_ts: i64, text: &str, group: Option<&Group>) -> Value {
@@ -351,6 +437,31 @@ pub fn reaction_envelope(
     })
 }
 
+/// Envelope of a typing notification. Telegram has no Signal-style typing
+/// expiry here; Corvus expires the entry itself.
+pub fn typing_envelope(
+    sender_key: &str,
+    sender_nick: &str,
+    started: bool,
+    group: Option<&Group>,
+    ts_ms: i64,
+) -> Value {
+    let mut typing = json!({
+        "action": if started { "STARTED" } else { "STOPPED" },
+    });
+    if let Some(group) = group {
+        typing["groupId"] = json!(group.id);
+    }
+    json!({
+        "source": sender_key,
+        "sourceUuid": sender_key,
+        "sourceName": sender_nick,
+        "timestamp": ts_ms,
+        "encrypted": false,
+        "typingMessage": typing,
+    })
+}
+
 /// Builds the Signal-shaped `syncMessage.sentMessage` envelope for a message
 /// of this account from its parsed content and the chat key of the other side.
 pub fn own_message_envelope(
@@ -379,8 +490,12 @@ pub fn own_message_envelope(
 /// Builds an envelope for a stored or fetched message, including messages sent
 /// by this account. Own messages use the Signal-shaped `syncMessage.sentMessage`
 /// form so Corvus adds them as outgoing history without a pending preview.
-pub fn envelope_from_message(message: &Message, own_user_id: i64) -> Option<Value> {
-    let incoming = build_incoming(message)?;
+pub fn envelope_from_message(
+    message: &Message,
+    reply: Option<&Message>,
+    own_user_id: i64,
+) -> Option<Value> {
+    let incoming = build_incoming(message, reply, own_user_id)?;
     if !message.outgoing() {
         return incoming.to_envelope();
     }
@@ -409,6 +524,7 @@ mod tests {
             ts_ms: 5,
             encrypted: false,
             group: None,
+            quote: None,
         };
         assert!(incoming.to_envelope().is_none());
     }
@@ -518,6 +634,7 @@ mod tests {
                 id: "tg:-100".into(),
                 name: "Friends".into(),
             }),
+            quote: None,
         };
         let envelope = own_message_envelope(&incoming, "tg:-100", 1).expect("content");
         assert_eq!(envelope["source"], json!("tg:1"));
@@ -562,6 +679,7 @@ mod tests {
                 id: "tg:-100".into(),
                 name: "Friends".into(),
             }),
+            quote: None,
         };
         let envelope = incoming.to_envelope().expect("content");
         assert_eq!(envelope["sourceUuid"], json!("tg:1"));
@@ -576,5 +694,59 @@ mod tests {
             envelope["dataMessage"]["attachments"][0]["size"],
             json!(123)
         );
+    }
+
+    #[test]
+    fn quotes_include_author_text_and_attachment_type() {
+        let incoming = Incoming {
+            sender_key: "tg:2".into(),
+            sender_nick: "Alice".into(),
+            body: "answer".into(),
+            attachments: vec![],
+            ts_ms: 77,
+            encrypted: false,
+            group: None,
+            quote: Some(IncomingQuote {
+                id: 55,
+                author_key: "tg:1".into(),
+                text: "question".into(),
+                content_type: "image/jpeg".into(),
+            }),
+        };
+        let envelope = incoming.to_envelope().expect("content");
+        let quote = &envelope["dataMessage"]["quote"];
+        assert_eq!(quote["id"], json!(55));
+        assert_eq!(quote["authorNumber"], json!("tg:1"));
+        assert_eq!(quote["authorUuid"], json!("tg:1"));
+        assert_eq!(quote["text"], json!("question"));
+        assert_eq!(quote["attachments"][0]["contentType"], json!("image/jpeg"));
+
+        let without_attachment = Incoming {
+            quote: Some(IncomingQuote {
+                content_type: String::new(),
+                ..incoming.quote.clone().expect("quote")
+            }),
+            ..incoming
+        };
+        let envelope = without_attachment.to_envelope().expect("content");
+        assert!(envelope["dataMessage"]["quote"]
+            .get("attachments")
+            .is_none());
+    }
+
+    #[test]
+    fn typing_envelopes_route_groups_and_direct_chats() {
+        let group = Group {
+            id: "tg:-100123".into(),
+            name: String::new(),
+        };
+        let direct = typing_envelope("tg:2", "", true, None, 900);
+        assert_eq!(direct["sourceUuid"], json!("tg:2"));
+        assert_eq!(direct["typingMessage"]["action"], json!("STARTED"));
+        assert!(direct["typingMessage"].get("groupId").is_none());
+
+        let group_stop = typing_envelope("tg:2", "", false, Some(&group), 901);
+        assert_eq!(group_stop["typingMessage"]["action"], json!("STOPPED"));
+        assert_eq!(group_stop["typingMessage"]["groupId"], json!("tg:-100123"));
     }
 }

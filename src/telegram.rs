@@ -302,20 +302,26 @@ async fn handle_update(
                 if message.peer_id().bare_id() == Some(daemon.user_id) {
                     return;
                 }
-                if let Some(value) = envelope::envelope_from_message(&message, daemon.user_id) {
+                let reply = reply_for(&message).await;
+                if let Some(value) =
+                    envelope::envelope_from_message(&message, reply.as_ref(), daemon.user_id)
+                {
                     daemon.notify("receive", json!({"envelope": value}));
                 }
                 return;
             }
-            if let Some(incoming) = envelope::incoming_from_message(&message) {
+            let reply = reply_for(&message).await;
+            if let Some(incoming) =
+                envelope::incoming_from_message(&message, reply.as_ref(), daemon.user_id)
+            {
                 daemon.notify_receive(incoming);
             }
         }
         Update::MessageEdited(message) => {
             handle_message_edited(daemon, message.into_inner()).await;
         }
-        Update::Raw(raw) => {
-            if let tl::enums::Update::MessageReactions(reactions) = raw.raw {
+        Update::Raw(raw) => match raw.raw {
+            tl::enums::Update::MessageReactions(reactions) => {
                 let tl::enums::MessageReactions::Reactions(full) = reactions.reactions;
                 let peer_id = PeerId::from(reactions.peer);
                 refresh_reactions(
@@ -328,7 +334,54 @@ async fn handle_update(
                 )
                 .await;
             }
-        }
+            tl::enums::Update::UserTyping(typing) => {
+                if typing.user_id != daemon.user_id {
+                    let sender = envelope::direct_key(typing.user_id);
+                    let value = envelope::typing_envelope(
+                        &sender,
+                        "",
+                        typing_started(&typing.action),
+                        None,
+                        envelope::now_ms(),
+                    );
+                    daemon.notify("receive", json!({"envelope": value}));
+                }
+            }
+            tl::enums::Update::ChatUserTyping(typing) => {
+                let sender_id = PeerId::from(typing.from_id).bare_id().unwrap_or_default();
+                if sender_id != daemon.user_id {
+                    if let Some(group) = PeerId::chat(typing.chat_id).and_then(group_for_peer) {
+                        let sender = envelope::direct_key(sender_id);
+                        let value = envelope::typing_envelope(
+                            &sender,
+                            "",
+                            typing_started(&typing.action),
+                            Some(&group),
+                            envelope::now_ms(),
+                        );
+                        daemon.notify("receive", json!({"envelope": value}));
+                    }
+                }
+            }
+            tl::enums::Update::ChannelUserTyping(typing) => {
+                let sender_id = PeerId::from(typing.from_id).bare_id().unwrap_or_default();
+                if sender_id != daemon.user_id {
+                    if let Some(group) = PeerId::channel(typing.channel_id).and_then(group_for_peer)
+                    {
+                        let sender = envelope::direct_key(sender_id);
+                        let value = envelope::typing_envelope(
+                            &sender,
+                            "",
+                            typing_started(&typing.action),
+                            Some(&group),
+                            envelope::now_ms(),
+                        );
+                        daemon.notify("receive", json!({"envelope": value}));
+                    }
+                }
+            }
+            _ => {}
+        },
         _ => {}
     }
 }
@@ -650,6 +703,102 @@ fn target_peer_id(params: &Value) -> Result<PeerId, String> {
     }
     let raw = string_param(params, &["recipient", "recipients"]).ok_or("no recipient given")?;
     parse_peer_key(raw)
+}
+
+async fn handle_send_typing(
+    client: &Client,
+    session: &Arc<SqliteSession>,
+    params: &Value,
+) -> Result<Value, String> {
+    let peer_id = target_peer_id(params)?;
+    let peer_ref = peer_ref_for(client, session, peer_id).await?;
+    let stop = params.get("stop").and_then(Value::as_bool).unwrap_or(false);
+    let action = if stop {
+        tl::enums::SendMessageAction::SendMessageCancelAction
+    } else {
+        tl::enums::SendMessageAction::SendMessageTypingAction
+    };
+    client
+        .action(peer_ref)
+        .oneshot(action)
+        .await
+        .map_err(|e| format!("cannot send the typing status: {e}"))?;
+    Ok(json!({}))
+}
+
+fn group_for_peer(peer: PeerId) -> Option<envelope::Group> {
+    if matches!(peer.kind(), PeerKind::User) {
+        return None;
+    }
+    let dialog_id = peer.bot_api_dialog_id()?;
+    Some(envelope::Group {
+        id: format!("tg:{dialog_id}"),
+        name: String::new(),
+    })
+}
+
+fn typing_started(action: &tl::enums::SendMessageAction) -> bool {
+    !matches!(
+        action,
+        tl::enums::SendMessageAction::SendMessageCancelAction
+            | tl::enums::SendMessageAction::SendMessageStopDraftAction(_)
+    )
+}
+
+/// Fetches the original message of a live reply so its quote can be shown.
+async fn reply_for(
+    message: &grammers_client::message::Message,
+) -> Option<grammers_client::message::Message> {
+    message.reply_to_message_id()?;
+    match message.get_reply().await {
+        Ok(reply) => reply,
+        Err(error) => {
+            eprintln!("corvus-gram: cannot load the quoted message: {error}");
+            None
+        }
+    }
+}
+
+/// Builds the envelopes of stored messages and fetches all quoted originals in
+/// one request per chat, so a history page does not need one request per reply.
+async fn envelopes_for_batch(
+    client: &Client,
+    pending: Vec<(grammers_client::message::Message, PeerRef)>,
+    own_user_id: i64,
+) -> Vec<Value> {
+    let mut reply_ids: HashMap<PeerRef, Vec<i32>> = HashMap::new();
+    for (message, peer_ref) in &pending {
+        if let Some(id) = message.reply_to_message_id() {
+            reply_ids.entry(*peer_ref).or_default().push(id);
+        }
+    }
+    let mut replies: HashMap<PeerRef, HashMap<i32, grammers_client::message::Message>> =
+        HashMap::new();
+    for (peer_ref, mut ids) in reply_ids {
+        ids.sort_unstable();
+        ids.dedup();
+        match client.get_messages_by_id(peer_ref, &ids).await {
+            Ok(found) => {
+                replies.insert(
+                    peer_ref,
+                    found.into_iter().flatten().map(|m| (m.id(), m)).collect(),
+                );
+            }
+            Err(error) => {
+                eprintln!("corvus-gram: cannot load quoted messages: {error}");
+            }
+        }
+    }
+    let mut envelopes = Vec::new();
+    for (message, peer_ref) in &pending {
+        let reply = message
+            .reply_to_message_id()
+            .and_then(|id| replies.get(peer_ref).and_then(|map| map.get(&id)));
+        if let Some(value) = envelope::envelope_from_message(message, reply, own_user_id) {
+            envelopes.push(value);
+        }
+    }
+    envelopes
 }
 
 /// Marks the whole chat as read after a successful send: writing a message
@@ -1202,7 +1351,7 @@ async fn list_contacts(
         let last_message = dialog
             .last_message
             .as_ref()
-            .and_then(|message| envelope::envelope_from_message(message, own_id));
+            .and_then(|message| envelope::envelope_from_message(message, None, own_id));
         let entry = people.entry(user_id).or_insert_with(|| Person {
             name: name.clone(),
             phone: phone.clone(),
@@ -1261,17 +1410,21 @@ async fn get_history(
         .and_then(Value::as_u64)
         .unwrap_or(50)
         .clamp(1, 100) as usize;
-    let mut messages = Vec::new();
+    let mut raw = Vec::new();
     let mut iterator = client.iter_messages(peer_ref).limit(limit);
     while let Some(message) = iterator
         .next()
         .await
         .map_err(|e| format!("cannot load the Telegram chat history: {e}"))?
     {
-        if let Some(value) = envelope::envelope_from_message(&message, daemon.user_id) {
-            messages.push(value);
-        }
+        raw.push(message);
     }
+    let mut messages = envelopes_for_batch(
+        client,
+        raw.into_iter().map(|message| (message, peer_ref)).collect(),
+        daemon.user_id,
+    )
+    .await;
     messages.reverse();
     Ok(json!({"messages": messages}))
 }
@@ -2045,6 +2198,7 @@ async fn fetch_history_import(
     }
     let state = guard.as_mut().ok_or("the history import is not ready")?;
     let mut messages = Vec::new();
+    let mut pending = Vec::new();
     while messages.len() < limit && !state.finished {
         if state.current.is_none() {
             if state.next_chat >= state.chats.len() {
@@ -2054,6 +2208,7 @@ async fn fetch_history_import(
             let peer_ref = state.chats[state.next_chat].peer_ref;
             state.current = Some(client.iter_messages(peer_ref));
         }
+        let peer_ref = state.chats[state.next_chat].peer_ref;
         let next = match state.current.as_mut() {
             Some(iterator) => iterator
                 .next()
@@ -2062,18 +2217,28 @@ async fn fetch_history_import(
             None => None,
         };
         match next {
-            Some(message) => {
-                if let Some(value) = envelope::envelope_from_message(&message, daemon.user_id) {
-                    messages.push(value);
-                    state.done_messages += 1;
-                }
-            }
+            Some(message) => pending.push((message, peer_ref)),
             None => {
                 state.current = None;
                 state.next_chat += 1;
                 state.done_chats = state.next_chat;
+                if state.next_chat >= state.chats.len() {
+                    state.finished = true;
+                }
             }
         }
+        let chunk = (limit - messages.len()).clamp(1, 100);
+        if pending.len() >= chunk || state.finished {
+            let batch =
+                envelopes_for_batch(client, std::mem::take(&mut pending), daemon.user_id).await;
+            state.done_messages += batch.len();
+            messages.extend(batch);
+        }
+    }
+    if !pending.is_empty() {
+        let batch = envelopes_for_batch(client, pending, daemon.user_id).await;
+        state.done_messages += batch.len();
+        messages.extend(batch);
     }
     if state.current.is_none() && state.next_chat >= state.chats.len() {
         state.finished = true;
@@ -2130,7 +2295,7 @@ async fn handle_rpc(
         "getContactProfile" => get_contact_profile(client, session, params).await,
         "updateProfile" => update_profile(client, session, params).await,
         "getAvatar" => Ok(json!({})),
-        "sendTyping" => Ok(json!({})),
+        "sendTyping" => handle_send_typing(client, session, params).await,
         "listIdentities" => Ok(json!([])),
         other => Err(format!(
             "method {other:?} is not supported in Telegram chats"
