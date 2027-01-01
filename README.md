@@ -121,7 +121,8 @@ stdin and writes responses and notifications on stdout. Supported methods:
   `getAttachment` / `downloadAttachment`, `deleteAttachment`, `sendTyping`
   (`stop: true` cancels the typing indicator). JPEG, PNG and WebP images go
   out as Telegram photos, GIF files as Telegram animations, and all other
-  files as documents.
+  files as documents. Several files of one message go out as a Telegram album
+  and are merged again on read.
   After every successful new `send` the whole chat (direct chat, group or
   channel) is marked as read on Telegram; if the marking fails, the send still
   succeeds.
