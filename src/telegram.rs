@@ -12,6 +12,7 @@ use crate::protocol;
 use crate::secrets;
 use base64::Engine;
 use grammers_client::client::MessageIter;
+use grammers_client::media::InputMedia;
 use grammers_client::message::{InputMessage, InputReactions};
 use grammers_client::peer::Peer;
 use grammers_client::sender::UpdatesConfiguration;
@@ -28,6 +29,8 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, Mutex};
 
 const MAX_AVATAR_BYTES: usize = 5 * 1024 * 1024;
+/// Telegram albums hold at most 10 items.
+const MAX_ALBUM_ITEMS: usize = 10;
 /// How many ids of messages sent over JSON-RPC are remembered to skip their
 /// echoed updates. The echo arrives right after the send; an id that fell off
 /// the list only causes a message Corvus drops by timestamp and author.
@@ -301,6 +304,34 @@ async fn handle_update(
                 // Saved Messages are not a chat, like in the history import.
                 if message.peer_id().bare_id() == Some(daemon.user_id) {
                     return;
+                }
+                // An album arrives as one update per item. Send the whole album
+                // once as one envelope and skip the updates of its other items.
+                if let Some(grouped_id) = message.grouped_id() {
+                    match album_messages(client, session, &message, grouped_id).await {
+                        Ok(album) => {
+                            for item in &album {
+                                if item.id() != message.id() {
+                                    remember_self_sent(daemon, dialog_id, item.id()).await;
+                                }
+                            }
+                            let reply = match album.first() {
+                                Some(first) => reply_for(first).await,
+                                None => None,
+                            };
+                            if let Some(value) = envelope::envelope_from_messages(
+                                &album,
+                                reply.as_ref(),
+                                daemon.user_id,
+                            ) {
+                                daemon.notify("receive", json!({"envelope": value}));
+                            }
+                            return;
+                        }
+                        Err(error) => {
+                            eprintln!("corvus-gram: cannot load an album: {error}");
+                        }
+                    }
                 }
                 let reply = reply_for(&message).await;
                 if let Some(value) =
@@ -759,16 +790,63 @@ async fn reply_for(
     }
 }
 
+/// Loads every item of the album around `message` (same `grouped_id`). The
+/// album items have nearby message ids, so a small window is enough.
+async fn album_messages(
+    client: &Client,
+    session: &Arc<SqliteSession>,
+    message: &grammers_client::message::Message,
+    grouped_id: i64,
+) -> Result<Vec<grammers_client::message::Message>, String> {
+    let peer_ref = peer_ref_for(client, session, message.peer_id()).await?;
+    let span = i32::try_from(MAX_ALBUM_ITEMS).unwrap_or(10);
+    let start = (message.id() - span).max(1);
+    let end = message.id() + span;
+    let ids: Vec<i32> = (start..=end).collect();
+    let found = client
+        .get_messages_by_id(peer_ref, &ids)
+        .await
+        .map_err(|e| format!("cannot load the album: {e}"))?;
+    let mut album: Vec<_> = found
+        .into_iter()
+        .flatten()
+        .filter(|item| item.grouped_id() == Some(grouped_id))
+        .collect();
+    album.sort_by_key(|item| item.id());
+    if album.is_empty() {
+        album.push(message.clone());
+    }
+    Ok(album)
+}
+
 /// Builds the envelopes of stored messages and fetches all quoted originals in
 /// one request per chat, so a history page does not need one request per reply.
+/// Messages of one Telegram album (same `grouped_id`) become one envelope, the
+/// same way Corvus stores a send with several attachments as one message.
 async fn envelopes_for_batch(
     client: &Client,
     pending: Vec<(grammers_client::message::Message, PeerRef)>,
     own_user_id: i64,
 ) -> Vec<Value> {
+    let mut groups: Vec<(PeerRef, Vec<grammers_client::message::Message>)> = Vec::new();
+    let mut albums: HashMap<(PeerRef, i64), usize> = HashMap::new();
+    for (message, peer_ref) in pending {
+        if let Some(grouped_id) = message.grouped_id() {
+            if let Some(&index) = albums.get(&(peer_ref, grouped_id)) {
+                groups[index].1.push(message);
+                continue;
+            }
+            albums.insert((peer_ref, grouped_id), groups.len());
+        }
+        groups.push((peer_ref, vec![message]));
+    }
+    // The oldest item (lowest id) names the timestamp and the quote.
+    for (_, messages) in &mut groups {
+        messages.sort_by_key(|message| message.id());
+    }
     let mut reply_ids: HashMap<PeerRef, Vec<i32>> = HashMap::new();
-    for (message, peer_ref) in &pending {
-        if let Some(id) = message.reply_to_message_id() {
+    for (peer_ref, messages) in &groups {
+        if let Some(id) = messages.first().and_then(|m| m.reply_to_message_id()) {
             reply_ids.entry(*peer_ref).or_default().push(id);
         }
     }
@@ -790,11 +868,12 @@ async fn envelopes_for_batch(
         }
     }
     let mut envelopes = Vec::new();
-    for (message, peer_ref) in &pending {
-        let reply = message
-            .reply_to_message_id()
+    for (peer_ref, messages) in &groups {
+        let reply = messages
+            .first()
+            .and_then(|message| message.reply_to_message_id())
             .and_then(|id| replies.get(peer_ref).and_then(|map| map.get(&id)));
-        if let Some(value) = envelope::envelope_from_message(message, reply, own_user_id) {
+        if let Some(value) = envelope::envelope_from_messages(messages, reply, own_user_id) {
             envelopes.push(value);
         }
     }
@@ -888,6 +967,53 @@ async fn send_file(
         .map_err(|e| format!("cannot send the attachment: {e}"))
 }
 
+/// Sends several files as one Telegram album. The caption goes on the first
+/// item, like Corvus attaches the text to the whole message.
+async fn send_album_items(
+    client: &Client,
+    peer: PeerRef,
+    files: &[String],
+    caption: &str,
+) -> Result<Vec<grammers_client::message::Message>, String> {
+    let mut medias = Vec::with_capacity(files.len());
+    for (index, path) in files.iter().enumerate() {
+        let metadata = tokio::fs::metadata(path)
+            .await
+            .map_err(|e| format!("cannot read the attachment {path:?}: {e}"))?;
+        if !metadata.is_file() {
+            return Err(format!("the attachment {path:?} is not a file"));
+        }
+        if metadata.len() == 0 {
+            return Err(format!("the attachment {path:?} is empty"));
+        }
+        let uploaded = client
+            .upload_file(path)
+            .await
+            .map_err(|e| format!("cannot upload the attachment {path:?}: {e}"))?;
+        let mime = mime_guess::from_path(path)
+            .first_or_octet_stream()
+            .essence_str()
+            .to_owned();
+        let mut media = InputMedia::new();
+        if index == 0 && !caption.is_empty() {
+            media = media.caption(caption.to_owned());
+        }
+        // Same rule as for a single file: normal photos become Telegram photos,
+        // GIFs and everything else stay documents.
+        media = if matches!(mime.as_str(), "image/jpeg" | "image/png" | "image/webp") {
+            media.photo(uploaded)
+        } else {
+            media.document(uploaded)
+        };
+        medias.push(media);
+    }
+    let sent = client
+        .send_album(peer, medias)
+        .await
+        .map_err(|e| format!("cannot send the attachments: {e}"))?;
+    Ok(sent.into_iter().flatten().collect())
+}
+
 async fn handle_send(
     client: &Client,
     session: &Arc<SqliteSession>,
@@ -971,13 +1097,29 @@ async fn handle_send(
         let sent = send_text(client, peer_ref, &message).await?;
         remember_self_sent(daemon, dialog_id, sent.id()).await;
         first_timestamp = Some(envelope::message_timestamp(&sent));
+    } else if files.len() == 1 {
+        let sent = send_file(client, peer_ref, &files[0], message.as_str()).await?;
+        remember_self_sent(daemon, dialog_id, sent.id()).await;
+        first_timestamp = Some(envelope::message_timestamp(&sent));
     } else {
-        for (index, path) in files.iter().enumerate() {
-            let caption = if index == 0 { message.as_str() } else { "" };
-            let sent = send_file(client, peer_ref, path, caption).await?;
-            remember_self_sent(daemon, dialog_id, sent.id()).await;
+        // Several files in one Corvus message go out as one Telegram album.
+        // Telegram still stores one message per item; the reads merge them again.
+        for (chunk_index, chunk) in files.chunks(MAX_ALBUM_ITEMS).enumerate() {
+            let caption = if chunk_index == 0 {
+                message.as_str()
+            } else {
+                ""
+            };
+            let sent = send_album_items(client, peer_ref, chunk, caption).await?;
+            for item in &sent {
+                remember_self_sent(daemon, dialog_id, item.id()).await;
+            }
             if first_timestamp.is_none() {
-                first_timestamp = Some(envelope::message_timestamp(&sent));
+                // The oldest item (lowest id) carries the timestamp Corvus stores.
+                first_timestamp = sent
+                    .iter()
+                    .min_by_key(|item| item.id())
+                    .map(envelope::message_timestamp);
             }
         }
     }
@@ -1418,6 +1560,25 @@ async fn get_history(
         .map_err(|e| format!("cannot load the Telegram chat history: {e}"))?
     {
         raw.push(message);
+    }
+    // A page can end in the middle of an album. Take the rest of the album too,
+    // so its items merge into one envelope with the oldest item's timestamp.
+    let mut extra = 0usize;
+    while let Some(group) = raw.last().and_then(|message| message.grouped_id()) {
+        if extra >= MAX_ALBUM_ITEMS {
+            break;
+        }
+        let next = iterator
+            .next()
+            .await
+            .map_err(|e| format!("cannot load the Telegram chat history: {e}"))?;
+        let Some(message) = next else { break };
+        let same_album = message.grouped_id() == Some(group);
+        raw.push(message);
+        extra += 1;
+        if !same_album {
+            break;
+        }
     }
     let mut messages = envelopes_for_batch(
         client,
@@ -2198,7 +2359,7 @@ async fn fetch_history_import(
     }
     let state = guard.as_mut().ok_or("the history import is not ready")?;
     let mut messages = Vec::new();
-    let mut pending = Vec::new();
+    let mut pending: Vec<(grammers_client::message::Message, PeerRef)> = Vec::new();
     while messages.len() < limit && !state.finished {
         if state.current.is_none() {
             if state.next_chat >= state.chats.len() {
@@ -2217,7 +2378,24 @@ async fn fetch_history_import(
             None => None,
         };
         match next {
-            Some(message) => pending.push((message, peer_ref)),
+            Some(message) => {
+                // Read a page up to an album boundary only: an album must not be
+                // split across two pages, or its items would not merge.
+                let chunk = (limit - messages.len()).clamp(1, 100);
+                let new_group = pending.last().is_none_or(|(last, last_peer)| {
+                    *last_peer != peer_ref
+                        || message.grouped_id().is_none()
+                        || last.grouped_id() != message.grouped_id()
+                });
+                if new_group && pending.len() >= chunk {
+                    let batch =
+                        envelopes_for_batch(client, std::mem::take(&mut pending), daemon.user_id)
+                            .await;
+                    state.done_messages += batch.len();
+                    messages.extend(batch);
+                }
+                pending.push((message, peer_ref));
+            }
             None => {
                 state.current = None;
                 state.next_chat += 1;
@@ -2226,13 +2404,6 @@ async fn fetch_history_import(
                     state.finished = true;
                 }
             }
-        }
-        let chunk = (limit - messages.len()).clamp(1, 100);
-        if pending.len() >= chunk || state.finished {
-            let batch =
-                envelopes_for_batch(client, std::mem::take(&mut pending), daemon.user_id).await;
-            state.done_messages += batch.len();
-            messages.extend(batch);
         }
     }
     if !pending.is_empty() {

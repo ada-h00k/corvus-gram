@@ -487,6 +487,28 @@ pub fn own_message_envelope(
     }))
 }
 
+/// Merges the parts of an album (or a single message) into one message.
+///
+/// Telegram stores an album as several messages that share a `grouped_id`, but
+/// Corvus sends and shows it as one message. The first part (the oldest item)
+/// supplies the timestamp, sender, group and quote; the caption may sit on any
+/// item, so the first non-empty text wins and all attachments are kept in
+/// order.
+pub fn merge_album_parts(parts: Vec<Incoming>) -> Option<Incoming> {
+    let mut iter = parts.into_iter();
+    let mut merged = iter.next()?;
+    for part in iter {
+        if merged.body.trim().is_empty() {
+            merged.body = part.body;
+        }
+        merged.attachments.extend(part.attachments);
+    }
+    if merged.body.trim().is_empty() && merged.attachments.is_empty() {
+        return None;
+    }
+    Some(merged)
+}
+
 /// Builds an envelope for a stored or fetched message, including messages sent
 /// by this account. Own messages use the Signal-shaped `syncMessage.sentMessage`
 /// form so Corvus adds them as outgoing history without a pending preview.
@@ -495,11 +517,31 @@ pub fn envelope_from_message(
     reply: Option<&Message>,
     own_user_id: i64,
 ) -> Option<Value> {
-    let incoming = build_incoming(message, reply, own_user_id)?;
-    if !message.outgoing() {
+    envelope_from_messages(std::slice::from_ref(message), reply, own_user_id)
+}
+
+/// Builds one envelope for the messages of an album, or for a single message.
+/// `messages` must be ordered oldest item first (lowest message id); that item
+/// names the timestamp and the quote. All attachments are kept, each with its
+/// own id, so Corvus can download them one by one.
+pub fn envelope_from_messages(
+    messages: &[Message],
+    reply: Option<&Message>,
+    own_user_id: i64,
+) -> Option<Value> {
+    let first = messages.first()?;
+    let mut parts = Vec::new();
+    for (index, message) in messages.iter().enumerate() {
+        let reply = if index == 0 { reply } else { None };
+        if let Some(part) = build_incoming(message, reply, own_user_id) {
+            parts.push(part);
+        }
+    }
+    let incoming = merge_album_parts(parts)?;
+    if !first.outgoing() {
         return incoming.to_envelope();
     }
-    let peer_id = message.peer_id();
+    let peer_id = first.peer_id();
     let dialog_id = peer_id.bot_api_dialog_id()?;
     let destination = direct_key(peer_id.bare_id().unwrap_or(dialog_id));
     own_message_envelope(&incoming, &destination, own_user_id)
@@ -732,6 +774,50 @@ mod tests {
         assert!(envelope["dataMessage"]["quote"]
             .get("attachments")
             .is_none());
+    }
+
+    #[test]
+    fn album_parts_merge_into_one_message() {
+        let photo = |id: &str| IncomingAttachment {
+            id: id.into(),
+            content_type: "image/jpeg".into(),
+            filename: "photo_1.jpg".into(),
+            size: 10,
+            width: 4,
+            height: 4,
+        };
+        let part = |body: &str, id: &str, ts_ms: i64| Incoming {
+            sender_key: "tg:1".into(),
+            sender_nick: "Me".into(),
+            body: body.into(),
+            attachments: vec![photo(id)],
+            ts_ms,
+            encrypted: false,
+            group: None,
+            quote: None,
+        };
+        // The oldest part names the timestamp, and both attachments survive.
+        let merged = merge_album_parts(vec![
+            part("caption", "tg_2_1_0", 10),
+            part("", "tg_2_2_0", 11),
+        ])
+        .expect("content");
+        assert_eq!(merged.ts_ms, 10);
+        assert_eq!(merged.body, "caption");
+        assert_eq!(merged.attachments.len(), 2);
+        assert_eq!(merged.attachments[1].id, "tg_2_2_0");
+        // A caption on a later item is kept too.
+        let merged =
+            merge_album_parts(vec![part("", "tg_2_1_0", 10), part("late", "tg_2_2_0", 11)])
+                .expect("content");
+        assert_eq!(merged.body, "late");
+        // Without any content the album is dropped, like a single empty message.
+        let empty = Incoming {
+            body: " ".into(),
+            attachments: vec![],
+            ..part("", "tg_2_1_0", 10)
+        };
+        assert!(merge_album_parts(vec![empty]).is_none());
     }
 
     #[test]
