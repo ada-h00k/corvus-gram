@@ -119,7 +119,9 @@ stdin and writes responses and notifications on stdout. Supported methods:
 - Messages and attachments: `send` (with `editTimestamp` for an edit),
   `remoteDelete` (delete a message for everyone), `sendReaction`,
   `getAttachment` / `downloadAttachment`, `deleteAttachment`, `sendTyping`
-  (`stop: true` cancels the typing indicator).
+  (`stop: true` cancels the typing indicator). JPEG, PNG and WebP images go
+  out as Telegram photos, GIF files as Telegram animations, and all other
+  files as documents.
   After every successful new `send` the whole chat (direct chat, group or
   channel) is marked as read on Telegram; if the marking fails, the send still
   succeeds.

@@ -12,7 +12,7 @@ use crate::protocol;
 use crate::secrets;
 use base64::Engine;
 use grammers_client::client::MessageIter;
-use grammers_client::media::InputMedia;
+use grammers_client::media::{InputMedia, Uploaded};
 use grammers_client::message::{InputMessage, InputReactions};
 use grammers_client::peer::Peer;
 use grammers_client::sender::UpdatesConfiguration;
@@ -927,6 +927,35 @@ async fn send_text(
         .map_err(|e| format!("cannot send the message: {e}"))
 }
 
+/// Builds a Telegram animation document for a GIF. GIFs stay documents so the
+/// original animated bytes survive, but the animated attribute makes Telegram
+/// clients play them inline as a GIF instead of offering a generic file.
+fn animation_media(uploaded: Uploaded, path: &str) -> tl::enums::InputMedia {
+    let name = std::path::Path::new(path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .unwrap_or("animation.gif")
+        .to_string();
+    tl::types::InputMediaUploadedDocument {
+        nosound_video: false,
+        force_file: false,
+        spoiler: false,
+        file: uploaded.raw,
+        thumb: None,
+        mime_type: "image/gif".to_owned(),
+        attributes: vec![
+            tl::types::DocumentAttributeFilename { file_name: name }.into(),
+            tl::types::DocumentAttributeAnimated {}.into(),
+        ],
+        stickers: None,
+        ttl_seconds: None,
+        video_cover: None,
+        video_timestamp: None,
+    }
+    .into()
+}
+
 async fn send_file(
     client: &Client,
     peer: PeerRef,
@@ -954,10 +983,12 @@ async fn send_file(
     if !caption.is_empty() {
         input = input.text(caption.to_owned());
     }
-    // Normal photos become Telegram photos (inline preview); GIFs and
-    // everything else stay documents so animation and file bytes survive.
+    // Normal photos become Telegram photos (inline preview), GIFs become
+    // animations, and everything else stays a document so the file bytes survive.
     input = if matches!(mime.as_str(), "image/jpeg" | "image/png" | "image/webp") {
         input.photo(uploaded)
+    } else if mime == "image/gif" {
+        input.media(animation_media(uploaded, path))
     } else {
         input.file(uploaded)
     };
@@ -999,9 +1030,11 @@ async fn send_album_items(
             media = media.caption(caption.to_owned());
         }
         // Same rule as for a single file: normal photos become Telegram photos,
-        // GIFs and everything else stay documents.
+        // GIFs become animations, and everything else stays a document.
         media = if matches!(mime.as_str(), "image/jpeg" | "image/png" | "image/webp") {
             media.photo(uploaded)
+        } else if mime == "image/gif" {
+            media.media(animation_media(uploaded, path))
         } else {
             media.document(uploaded)
         };
