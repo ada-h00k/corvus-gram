@@ -14,7 +14,7 @@ on:
       tag:
         description: Release tag that receives the files
         required: true
-        default: v1.2.1
+        default: v1.5.1
 
 permissions:
   contents: read
@@ -31,6 +31,11 @@ jobs:
             runner: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             artifact: corvus-gram-linux-x86_64
+            file: corvus-gram
+          - name: Linux aarch64
+            runner: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+            artifact: corvus-gram-linux-aarch64
             file: corvus-gram
           - name: Windows x86_64
             runner: windows-2022
@@ -54,6 +59,15 @@ jobs:
         with:
           toolchain: stable
           targets: ${{ matrix.target }}
+
+      # cc and SQLite build C code; the arm64 image may lack these tools.
+      - name: Install Linux build dependencies (aarch64)
+        if: matrix.target == 'aarch64-unknown-linux-gnu'
+        shell: bash
+        run: |
+          set -euxo pipefail
+          sudo apt-get update
+          sudo apt-get install --yes build-essential cmake clang libclang-dev pkg-config
 
       - name: Set up MSVC
         if: runner.os == 'Windows'
@@ -140,6 +154,11 @@ jobs:
           cp artifacts/corvus-gram-linux-x86_64/corvus-gram stage/linux/corvus-gram
           chmod 755 stage/linux/corvus-gram
           tar -C stage/linux -czf "dist/corvus-gram-${version}-linux-x86_64.tar.gz" corvus-gram
+
+          mkdir -p stage/linux-aarch64
+          cp artifacts/corvus-gram-linux-aarch64/corvus-gram stage/linux-aarch64/corvus-gram
+          chmod 755 stage/linux-aarch64/corvus-gram
+          tar -C stage/linux-aarch64 -czf "dist/corvus-gram-${version}-linux-aarch64.tar.gz" corvus-gram
 
           mkdir -p stage/macos
           cp artifacts/corvus-gram-macos-arm64/corvus-gram stage/macos/corvus-gram
